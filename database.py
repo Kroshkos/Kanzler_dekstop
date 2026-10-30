@@ -7,11 +7,13 @@ PBKDF2-хешей.
 """
 
 import hashlib
+import hmac
 import os
 import re
 import sqlite3
 
 from db_schema import (
+    NOT_NULL_STUDENT_FIELDS,
     SCHEMA_STUDENTS,
     SCHEMA_USERS,
     STUDENT_COLUMNS,
@@ -28,13 +30,19 @@ DB_PATH = os.environ.get("KANZLER_DB", os.path.join(BASE_DIR, "kanzler.db"))
 _IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 assert all(_IDENTIFIER_RE.match(c) for c in STUDENT_COLUMNS)
 
-_NOT_NULL_FIELDS = ("o_surname", "o_name", "o_lastname", "o_course", "o_group_name")
+_NOT_NULL_FIELDS = NOT_NULL_STUDENT_FIELDS
 
 _INTEGER_FIELDS = {
     "o_age", "o_course", "if_number_of_children",
     "da_score_chemistry", "da_score_biology", "da_score_rusian",
     "da_score_fp", "da_summary_score", "da_group_number",
+    "da_score_diploma",
 }
+
+# Параметры хеширования паролей. Поддерживаются два формата stored-значения:
+#   новый:  pbkdf2_sha256$<итерации>$<соль hex>$<хеш hex>
+#   старый: <соль hex>$<хеш hex>         (100 000 итераций, для совместимости)
+PBKDF2_ITERATIONS = 600_000
 
 
 def connect_to_db() -> sqlite3.Connection:
@@ -65,18 +73,48 @@ def init_db() -> list[str]:
 def _hash_password(password: str, salt: bytes | None = None) -> str:
     if salt is None:
         salt = os.urandom(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
-    return salt.hex() + "$" + digest.hex()
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
+                                 salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}$" + salt.hex() + "$" + digest.hex()
 
 
 def _verify_password(password: str, stored: str) -> bool:
     try:
-        salt_hex, digest_hex = stored.split("$", 1)
+        parts = stored.split("$")
+        if len(parts) == 4 and parts[0] == "pbkdf2_sha256":
+            algorithm, iterations, salt_hex, digest_hex = parts
+            salt = bytes.fromhex(salt_hex)
+            candidate = hashlib.pbkdf2_hmac(
+                "sha256", password.encode("utf-8"), salt,
+                int(iterations)).hex()
+            return hmac.compare_digest(candidate, digest_hex)
+        # старый формат: "<salt_hex>$<digest_hex>" (100 000 итераций)
+        salt_hex, digest_hex = parts[0], parts[1]
+        if len(parts) != 2:
+            return False
         salt = bytes.fromhex(salt_hex)
-    except ValueError:
+    except (ValueError, IndexError):
         return False
-    candidate = _hash_password(password, salt)
-    return candidate.split("$", 1)[1] == digest_hex
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
+                                 salt, 100_000)
+    return hmac.compare_digest(digest.hex(), digest_hex)
+
+
+def change_password(username: str, old_password: str, new_password: str) -> bool:
+    """Меняет пароль пользователя. True при успехе."""
+    if not new_password or len(new_password) < 4:
+        return False
+    with connect_to_db() as conn:
+        row = conn.execute(
+            "SELECT password_hash FROM users WHERE username = ?", (username,)
+        ).fetchone()
+        if row is None or not _verify_password(old_password, row["password_hash"]):
+            return False
+        conn.execute(
+            "UPDATE users SET password_hash = ? WHERE username = ?",
+            (_hash_password(new_password), username))
+        conn.commit()
+    return True
 
 
 def _ensure_default_user(conn: sqlite3.Connection) -> None:
@@ -227,20 +265,90 @@ def delete_student(student_id: int) -> int:
         return cur.rowcount
 
 
-def get_students(search: str = "") -> list[sqlite3.Row]:
-    """Список студентов; при search фильтрует по ФИО/группе (безопасно)."""
+def _collation_nocase(locale: str) -> bool:
+    """Пытаемся включить ICU-коллаацию NOCASE (если доступна PyICU)."""
+    try:
+        import icu
+    except ImportError:
+        return False
+    try:
+        coll = icu.Collator.createInstance(icu.Locale(locale))
+        coll.setStrength(icu.Collator.SECONDARY)
+
+        def _cmp(a, b):
+            return coll.compare(str(a), str(b))
+        sqlite3.Connection.create_collation(None, "icu_nocase", _cmp)
+        return True
+    except Exception:
+        return False
+
+
+_USE_ICU = _collation_nocase("ru")
+
+
+def _fold(expr: str) -> str:
+    """SQL-выражение для регистро/ё-независимого сравнения текста.
+
+    Встроенные LOWER/UPPER в SQLite работают только с латиницей, поэтому
+    при недоступности ICU-коллации используется Python-функция lower_ru()
+    (полный Unicode-lower + замена 'ё' на 'е').
+    """
+    if _USE_ICU:
+        return f"{expr} COLLATE icu_nocase"
+    return f"REPLACE(lower_ru({expr}), 'ё', 'е')"
+
+
+def _lower_ru(text):
+    """Полное Unicode-приведение к нижнему регистру (включая кириллицу)."""
+    return "" if text is None else str(text).lower().replace("Ё", "е").replace("ё", "е")
+
+
+def _build_search_cond(search: str):
+    """Регистронезависимое условие поиска по ФИО/группе.
+
+    SQLite встроенный LIKE не меняет регистр кириллицы, поэтому сравнение
+    идёт через свёртку регистра (_fold): ICU-collation (если доступна)
+    либо LOWER+REPLACE('ё'->'е').
+    """
+    like = f"%{_lower_ru(search.strip())}%"
+    concat = ("o_surname || ' ' || o_name || ' ' || COALESCE(o_lastname, '')"
+              " || ' ' || COALESCE(o_group_name, '')")
+    return f"{_fold(concat)} LIKE ?", (like,)
+
+
+def get_students(search: str = "", limit: int | None = None,
+                 offset: int = 0) -> list[sqlite3.Row]:
+    """Список студентов; при search фильтрует по ФИО/группе (безопасно).
+
+    limit=None — без ограничения выборки; иначе не более `limit` записей,
+    начиная со смещения `offset` (для пагинации).
+    """
     with connect_to_db() as conn:
-        if search:
-            like = f"%{search.strip()}%"
+        if not _USE_ICU:
+            conn.create_function("lower_ru", 1, _lower_ru)
+        sql = "SELECT * FROM students"
+        params: tuple = ()
+        if search and search.strip():
+            cond, params = _build_search_cond(search)
+            sql += f" WHERE {cond}"
+        sql += " ORDER BY o_surname, o_name, id"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params = params + (int(limit), int(offset))
+        return conn.execute(sql, params).fetchall()
+
+
+def count_students(search: str = "") -> int:
+    """Число студентов, удовлетворяющих условию поиска."""
+    with connect_to_db() as conn:
+        if not _USE_ICU:
+            conn.create_function("lower_ru", 1, _lower_ru)
+        if search and search.strip():
+            cond, params = _build_search_cond(search)
             return conn.execute(
-                """SELECT * FROM students
-                   WHERE o_surname LIKE ? OR o_name LIKE ? OR o_group_name LIKE ?
-                   ORDER BY o_surname, o_name""",
-                (like, like, like),
-            ).fetchall()
-        return conn.execute(
-            "SELECT * FROM students ORDER BY o_surname, o_name"
-        ).fetchall()
+                f"SELECT COUNT(*) FROM students WHERE {cond}", params
+            ).fetchone()[0]
+        return conn.execute("SELECT COUNT(*) FROM students").fetchone()[0]
 
 
 def get_student(student_id: int):
@@ -251,8 +359,34 @@ def get_student(student_id: int):
 
 
 def get_student_count() -> int:
-    with connect_to_db() as conn:
-        return conn.execute("SELECT COUNT(*) FROM students").fetchone()[0]
+    """Общее число студентов (без фильтра)."""
+    return count_students("")
+
+
+# ---------------------------------------------------------------------------
+# Экспорт
+# ---------------------------------------------------------------------------
+CSV_EXPORT_COLUMNS = [
+    "id", "o_surname", "o_name", "o_lastname", "o_age", "o_course",
+    "o_group_name", "o_date_of_birth", "o_citizenship",
+    "kontact_residential_address", "kontact_number", "kontact_email",
+    "ld_inn", "ld_snils", "ld_oms",
+]
+
+
+def export_students_csv(path: str, search: str = "") -> int:
+    """Выгружает студентов (с учётом поиска) в CSV; возвращает число строк."""
+    import csv
+
+    rows = get_students(search)
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f, delimiter=";")
+        # FIELD_LABELS определён ниже в этом модуле — обращение во время вызова
+        writer.writerow([FIELD_LABELS.get(c, c.upper()) for c in CSV_EXPORT_COLUMNS])
+        for row in rows:
+            writer.writerow(["" if row[c] is None else row[c]
+                             for c in CSV_EXPORT_COLUMNS])
+    return len(rows)
 
 
 # ---------------------------------------------------------------------------

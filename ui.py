@@ -94,6 +94,7 @@ class LoginPage(BasePage):
         try:
             if db.check_user(username, password):
                 self.app.logged_in = True
+                self.app.username = username
                 self.go(lambda: MenuPage(self.app))
             else:
                 self.error_text.value = "Неверное имя пользователя или пароль"
@@ -126,6 +127,9 @@ class MenuPage(BasePage):
                          lambda e: self.go(lambda: VprWorkPage(self.app)),
                          icon=ft.Icons.SHIELD),
             ft.Container(ft.Divider(), width=320),
+            _menu_button("Сменить пароль",
+                         lambda e: self.go(lambda: ChangePasswordPage(self.app)),
+                         icon=ft.Icons.KEY),
             _menu_button("Выйти", lambda e: self._logout(),
                          icon=ft.Icons.LOGOUT, width=320),
         ]
@@ -138,7 +142,66 @@ class MenuPage(BasePage):
 
     def _logout(self, e=None):
         self.app.logged_in = False
+        self.app.username = None
         self.go(lambda: LoginPage(self.app))
+
+
+# ---------------------------------------------------------------------------
+# Смена пароля
+# ---------------------------------------------------------------------------
+class ChangePasswordPage(BasePage):
+    def __init__(self, app: "App"):
+        super().__init__(app)
+        self.old_password = ft.TextField(label="Текущий пароль", width=300,
+                                         password=True, can_reveal_password=True)
+        self.new_password = ft.TextField(label="Новый пароль (мин. 4 символа)",
+                                         width=300, password=True,
+                                         can_reveal_password=True)
+        self.repeat_password = ft.TextField(label="Повторите новый пароль",
+                                            width=300, password=True,
+                                            can_reveal_password=True)
+        self.error_text = ft.Text("", color="red", size=13)
+
+        self.controls = [
+            ft.Text("Смена пароля", size=24, weight=ft.FontWeight.BOLD),
+            ft.Text(f"Пользователь: {app.username or ''}", size=13, color="grey"),
+            self.old_password,
+            self.new_password,
+            self.repeat_password,
+            self.error_text,
+            ft.Row(
+                [
+                    _menu_button("Сохранить", self._submit, icon=ft.Icons.SAVE,
+                                 width=180),
+                    _menu_button("Назад", lambda e: self.go(lambda: MenuPage(self.app)),
+                                 icon=ft.Icons.ARROW_BACK, width=180),
+                ],
+                alignment=ft.MainAxisAlignment.CENTER,
+                spacing=12,
+            ),
+        ]
+
+    def _submit(self, e=None):
+        errors = []
+        old = self.old_password.value or ""
+        new = self.new_password.value or ""
+        repeat = self.repeat_password.value or ""
+        if not old:
+            errors.append("Введите текущий пароль.")
+        if len(new) < 4:
+            errors.append("Новый пароль должен быть не короче 4 символов.")
+        if new != repeat:
+            errors.append("Пароли не совпадают.")
+        if errors:
+            self.error_text.value = "\n".join(errors)
+            self.flet_page.update()
+            return
+        if db.change_password(self.app.username, old, new):
+            self.notify("Пароль изменён.")
+            self.go(lambda: MenuPage(self.app))
+        else:
+            self.error_text.value = "Текущий пароль указан неверно."
+            self.flet_page.update()
 
 
 # ---------------------------------------------------------------------------
@@ -259,10 +322,14 @@ class StudentsListPage(BasePage):
 
     def __init__(self, app: "App"):
         super().__init__(app)
+        self.page_index = 0
         self.search_field = ft.TextField(
             label="Поиск по фамилии / имени / группе", width=340,
-            on_submit=lambda e: self._reload())
+            on_submit=lambda e: self._search())
         self.status_text = ft.Text("", size=13, color="grey")
+        self.prev_button = ft.OutlinedButton("← Назад", on_click=self._prev_page)
+        self.next_button = ft.OutlinedButton("Вперёд →", on_click=self._next_page)
+        self.page_info = ft.Text("", size=13)
         self.table = ft.DataTable(
             columns=[
                 ft.DataColumn(ft.Text("ID")),
@@ -282,22 +349,24 @@ class StudentsListPage(BasePage):
                 [
                     self.search_field,
                     ft.FilledButton("Найти", icon=ft.Icons.SEARCH,
-                                    on_click=lambda e: self._reload()),
+                                    on_click=lambda e: self._search()),
                     ft.OutlinedButton("Сброс", on_click=lambda e: self._reset_search()),
                 ],
                 alignment=ft.MainAxisAlignment.CENTER,
             ),
-            ft.Row(
-                [ft.Text("⚠ Кнопки ✏/🗑 работают после обновления списка (перезахода на страницу).",
-                         size=11, color="grey")],
-                visible=False,
-            ),
             self.status_text,
             ft.Column([self.table], scroll=ft.ScrollMode.AUTO, width=float("inf")),
+            ft.Row(
+                [self.prev_button, self.page_info, self.next_button],
+                alignment=ft.MainAxisAlignment.CENTER,
+                spacing=16,
+            ),
             ft.Row(
                 [
                     _menu_button("Обновить", lambda e: self._reload(),
                                  icon=ft.Icons.REFRESH, width=180),
+                    _menu_button("Экспорт CSV", self._export_csv,
+                                 icon=ft.Icons.DOWNLOAD, width=180),
                     _menu_button("Назад", lambda e: self.go(lambda: KadriWorkPage(self.app)),
                                  icon=ft.Icons.ARROW_BACK, width=180),
                 ],
@@ -306,34 +375,84 @@ class StudentsListPage(BasePage):
         ]
         self._reload(update=False)
 
+    def _export_csv(self, e=None):
+        import datetime
+        import os
+
+        filename = (f"students_{datetime.date.today():%Y%m%d_%H%M%S}.csv")
+        path = os.path.join(os.path.expanduser("~"), filename)
+        try:
+            n = db.export_students_csv(path, self.search_field.value or "")
+            self.notify(f"Экспортировано {n} записей в {path}")
+        except Exception as ex:
+            self.status_text.value = f"Ошибка экспорта: {ex}"
+            self.flet_page.update()
+
+    # Навигация по страницам -------------------------------------------------
+    def _total_pages(self, total: int) -> int:
+        return max(1, (total + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+
+    def _prev_page(self, e=None):
+        if self.page_index > 0:
+            self.page_index -= 1
+            self._reload()
+
+    def _next_page(self, e=None):
+        self.page_index += 1
+        self._reload()
+
+    def _search(self):
+        self.page_index = 0
+        self._reload()
+
     def _reset_search(self, e=None):
         self.search_field.value = ""
-        self._reload()
+        self._search()
 
     def _edit(self, student_id: int):
         def handler(e=None):
             self.go(lambda: StudentFormPage(self.app, student_id=student_id))
         return handler
 
-    def _delete(self, student_id: int):
-        def handler(e=None):
+    def _confirm_delete(self, student_id: int, full_name: str):
+        def do_delete(e=None):
             try:
                 db.delete_student(student_id)
-                self.notify(f"Студент id {student_id} удалён.")
-                self._reload()
+                self.notify(f"Студент {full_name} (id {student_id}) удалён.")
             except Exception as ex:
                 self.status_text.value = f"Ошибка удаления: {ex}"
-                self.flet_page.update()
-        return handler
+            self.flet_page.close(dialog)
+            self._reload()
+
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Подтверждение удаления"),
+            content=ft.Text(f"Удалить запись «{full_name}» (id {student_id})?"),
+            actions=[
+                ft.TextButton("Отмена", on_click=lambda e: self.flet_page.close(dialog)),
+                ft.FilledButton("Удалить", icon=ft.Icons.DELETE, on_click=do_delete),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        self.flet_page.show_dialog(dialog)
 
     def _reload(self, e=None, update: bool = True):
+        search = self.search_field.value or ""
         try:
-            students = db.get_students(self.search_field.value or "")
+            total = db.count_students(search)
+            pages = self._total_pages(total)
+            if self.page_index >= pages:
+                self.page_index = pages - 1
+            students = db.get_students(
+                search, limit=self.PAGE_SIZE, offset=self.page_index * self.PAGE_SIZE)
         except Exception as ex:
             self.status_text.value = f"Ошибка загрузки: {ex}"
-            students = []
+            students, total, pages = [], 0, 1
+
         rows = []
-        for s in students[: self.PAGE_SIZE]:
+        for s in students:
+            full_name = " ".join(x for x in
+                                 (s["o_surname"], s["o_name"], s["o_lastname"]) if x)
             rows.append(ft.DataRow(cells=[
                 ft.DataCell(ft.Text(str(s["id"]))),
                 ft.DataCell(ft.Text(s["o_surname"] or "")),
@@ -345,13 +464,17 @@ class StudentsListPage(BasePage):
                     ft.IconButton(icon=ft.Icons.EDIT, tooltip="Редактировать",
                                   on_click=self._edit(s["id"])),
                     ft.IconButton(icon=ft.Icons.DELETE, tooltip="Удалить",
-                                  on_click=self._delete(s["id"])),
+                                  on_click=self._confirm_delete(s["id"], full_name)),
                 ])),
             ]))
         self.table.rows = rows
-        more = "" if len(students) <= self.PAGE_SIZE else \
-            f" Показаны первые {self.PAGE_SIZE} из {len(students)}."
-        self.status_text.value = f"Найдено записей: {len(students)}.{more}"
+        first = self.page_index * self.PAGE_SIZE + 1 if total else 0
+        last = min(total, (self.page_index + 1) * self.PAGE_SIZE)
+        self.status_text.value = f"Всего записей: {total}."
+        self.page_info.value = (f"Страница {self.page_index + 1} из {pages}"
+                                f" (записи {first}–{last})") if total else "Нет записей"
+        self.prev_button.disabled = self.page_index <= 0
+        self.next_button.disabled = self.page_index >= pages - 1
         if update:
             self.flet_page.update()
 
@@ -387,6 +510,7 @@ class App:
     def __init__(self, page: ft.Page):
         self.page = page
         self.logged_in = False
+        self.username: str | None = None
 
         page.title = "Канцлер"
         page.padding = 24
