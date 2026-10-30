@@ -85,21 +85,25 @@ LEGACY_RENAMES = {
 
 # Столбец id задаётся отдельно (PRIMARY KEY AUTOINCREMENT),
 # остальные по умолчанию TEXT, кроме числовых.
-_INTEGER_COLUMNS = {
+INTEGER_FIELDS = INTEGER_COLUMNS = {
     "o_age", "o_course", "if_number_of_children",
     "ld_pasport_series", "ld_pasport_number", "ld_vb_number",
     "ld_vb_contract_number", "ld_education_number", "ld_drl_number",
     "ld_ccv_number", "da_score_chemistry", "da_score_biology",
     "da_score_rusian", "da_score_fp", "da_summary_score", "da_group_number",
+    "da_score_diploma",
 }
+
+
+_NOT_NULL_COLUMNS = NOT_NULL_STUDENT_FIELDS = (
+    "o_surname", "o_name", "o_lastname", "o_course", "o_group_name")
 
 
 def _column_ddl(name: str) -> str:
     if name == "id":
         return "id INTEGER PRIMARY KEY AUTOINCREMENT"
-    col_type = "INTEGER" if name in _INTEGER_COLUMNS else "TEXT"
-    not_null = " NOT NULL" if name in ("o_surname", "o_name", "o_lastname",
-                                       "o_course", "o_group_name") else ""
+    col_type = "INTEGER" if name in INTEGER_COLUMNS else "TEXT"
+    not_null = " NOT NULL" if name in _NOT_NULL_COLUMNS else ""
     return f"{name} {col_type}{not_null}"
 
 
@@ -146,12 +150,19 @@ def migrate_db(conn: sqlite3.Connection) -> list[str]:
             existing.remove(old)
             existing.append(new)
 
+    has_rows = conn.execute("SELECT COUNT(*) FROM students").fetchone()[0] > 0
+
     for column in STUDENT_COLUMNS:
         if column == "id":
             continue
         if column not in existing:
-            conn.execute(
-                f"ALTER TABLE students ADD COLUMN {_column_ddl(column)}")
+            ddl = _column_ddl(column)
+            if has_rows and column in _NOT_NULL_COLUMNS:
+                # SQLite запрещает добавлять NOT NULL без DEFAULT в непустую
+                # таблицу; временный DEFAULT '' сохраняет старые строки,
+                # обязательность поля обеспечивает валидация приложения.
+                ddl += " DEFAULT ''"
+            conn.execute(f"ALTER TABLE students ADD COLUMN {ddl}")
             actions.append(f"added column {column}")
             existing.append(column)
 
