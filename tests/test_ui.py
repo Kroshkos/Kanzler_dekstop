@@ -226,6 +226,85 @@ class TestStudentsListPage(UiTestCase):
         page_obj = ui.StudentsListPage(self.app)
         self.assertEqual(len(page_obj.table.rows), 3)
         self.assertIn("Всего записей: 3", page_obj.status_text.value)
+        # расширенное представление: 12 колонок (11 данных + «Действия»)
+        self.assertEqual(len(page_obj.table.columns), 12)
+        self.assertEqual(len(page_obj.table.rows[0].cells), 12)
+
+    def test_sort_new_columns(self):
+        """Сортировка по колонкам расширенного представления."""
+        db.add_student(dict(self.BASE, o_surname="Петров",
+                            o_date_of_birth="2001-05-04",
+                            kontact_number="+7 900 000-00-01",
+                            da_summary_score="250"))
+        page_obj = ui.StudentsListPage(self.app)
+
+        class Ev:
+            sort_ascending = True
+
+        page_obj._make_sorter("o_date_of_birth")(Ev())
+        self.assertEqual(page_obj.sort_by, "o_date_of_birth")
+        first = page_obj.table.rows[0].cells[6].content.value
+        self.assertEqual(first, "2001-05-04")     # у остальных дата пуста
+
+        Ev.sort_ascending = False
+        page_obj._make_sorter("da_summary_score")(Ev())
+        self.assertEqual(page_obj.sort_by, "da_summary_score")
+        self.assertTrue(page_obj.sort_desc)
+        first = page_obj.table.rows[0].cells[10].content.value
+        self.assertEqual(first, "250")             # DESC — максимум первым
+
+    def test_dropdown_filters_course_and_group(self):
+        db.add_student(dict(self.BASE, o_surname="Курс2", o_course="3"))
+        db.add_student(dict(self.BASE, o_surname="ГрБ", o_group_name="Б-202"))
+        page_obj = ui.StudentsListPage(self.app)
+        # в выпадающих списках есть значения из БД + «Все»
+        course_keys = [o.key for o in page_obj.course_filter.options]
+        self.assertIn("3", course_keys)
+        group_keys = [o.key for o in page_obj.group_filter.options]
+        self.assertIn("Б-202", group_keys)
+
+        page_obj.course_filter.value = "3"
+        page_obj._apply_filter()
+        self.assertEqual([r.cells[1].content.value for r in page_obj.table.rows],
+                         ["Курс2"])
+        self.assertIn("Фильтры:", page_obj.status_text.value)
+
+        page_obj.group_filter.value = "б-202"      # без учёта регистра
+        page_obj._apply_filter()
+        self.assertEqual(len(page_obj.table.rows), 0)  # пересечения нет
+
+        page_obj._reset_search(None)               # сброс очищает и фильтры
+        self.assertEqual(len(page_obj.table.rows), 5)
+        self.assertNotIn("Фильтры:", page_obj.status_text.value)
+
+    def test_backup_button_creates_copy(self):
+        # копия делается из файла, на который указывает db.DB_PATH;
+        # в тестовой среде это temp-БД текущего теста — проверяем кнопкой UI,
+        # что обработчик создаёт файл и показывает SnackBar.
+        page_obj = ui.StudentsListPage(self.app)
+
+        def _find_button(controls):
+            for c in controls:
+                if isinstance(c, ft.FilledButton):
+                    if getattr(c.content, "value", None) == "Резервная копия":
+                        return c
+                for attr in ("controls",):
+                    inner = getattr(c, attr, None)
+                    if inner:
+                        found = _find_button(inner)
+                        if found:
+                            return found
+            return None
+
+        btn = _find_button(page_obj.controls)
+        self.assertIsNotNone(btn)
+        btn.on_click(None)
+        backups = db.list_backups()
+        self.assertEqual(len(backups), 1)
+        self.assertTrue(os.path.exists(backups[0]["path"]))
+        snackbars = _texts_of_snackbars(self.app.page)
+        self.assertTrue(any("Резервная копия создана" in s
+                            for s in snackbars))
 
     def test_sort_click_toggles_and_resets_page(self):
         page_obj = ui.StudentsListPage(self.app)

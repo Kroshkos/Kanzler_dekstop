@@ -23,9 +23,14 @@ class TestOrderBySql(unittest.TestCase):
     def test_whitelist_rejects_unknown_and_injection(self):
         # неизвестная колонка / попытка инъекции -> порядок по умолчанию
         for bad in ("evil", "o_surname; DROP TABLE students", "", None,
-                    "1=1", "id"):
+                    "1=1"):
             sql = db._build_order_by(bad, False)
             self.assertEqual(sql, "ORDER BY o_surname, o_name, id")
+
+    def test_id_column_sortable(self):
+        # расширенное представление: сортировка по id поддержана явно
+        self.assertEqual(db._build_order_by("id", False), "ORDER BY id ASC")
+        self.assertEqual(db._build_order_by("id", True), "ORDER BY id DESC")
 
     def test_text_column_uses_collation(self):
         sql = db._build_order_by("o_surname", False)
@@ -90,6 +95,92 @@ class TestSortingInDb(DbTestCase):
     def test_injection_via_sort_by_is_harmless(self):
         rows = db.get_students(sort_by="o_surname; DROP TABLE students")
         self.assertEqual(len(rows), len(self.ROWS))   # таблица цела
+
+    def test_sort_by_id(self):
+        ids_asc = [r["id"] for r in db.get_students(sort_by="id")]
+        self.assertEqual(ids_asc, sorted(ids_asc))
+        ids_desc = [r["id"] for r in
+                    db.get_students(sort_by="id", sort_desc=True)]
+        self.assertEqual(ids_desc, sorted(ids_desc, reverse=True))
+
+
+class TestFilters(DbTestCase):
+    def setUp(self):
+        super().setUp()
+        db.add_student({"o_surname": "А", "o_name": "Б", "o_lastname": "В",
+                        "o_course": "1", "o_group_name": "А-101"})
+        db.add_student({"o_surname": "Г", "o_name": "Д", "o_lastname": "Е",
+                        "o_course": "2", "o_group_name": "б-202"})
+        db.add_student({"o_surname": "Ж", "o_name": "З", "o_lastname": "И",
+                        "o_course": "2", "o_group_name": "А-101"})
+
+    def test_filter_by_course(self):
+        rows = db.get_students(filters={"o_course": "2"})
+        self.assertEqual({r["o_surname"] for r in rows}, {"Г", "Ж"})
+        self.assertEqual(db.count_students(filters={"o_course": "2"}), 2)
+
+    def test_filter_by_group_case_insensitive(self):
+        # «Б-202» в верхнем регистре находит группу «б-202»
+        rows = db.get_students(filters={"o_group_name": "Б-202"})
+        self.assertEqual([r["o_surname"] for r in rows], ["Г"])
+
+    def test_filter_combined_with_search(self):
+        rows = db.get_students(search="а", filters={"o_course": "1"})
+        self.assertEqual([r["o_surname"] for r in rows], ["А"])
+
+    def test_empty_and_unknown_filters_ignored(self):
+        rows = db.get_students(filters={"o_course": "",
+                                        "evil; DROP TABLE students": "1"})
+        self.assertEqual(len(rows), 3)          # ничего не отфильтровано
+        self.assertEqual(db.count_students(filters=None), 3)
+
+    def test_distinct_values_for_dropdown(self):
+        self.assertEqual(db.distinct_values("o_course"), ["1", "2"])
+        groups = db.distinct_values("o_group_name")
+        self.assertEqual(sorted(groups), sorted(["А-101", "б-202"]))
+        with self.assertRaises(ValueError):
+            db.distinct_values("evil")
+
+    def test_export_respects_filters(self):
+        import tempfile
+        home = tempfile.mkdtemp()
+        path = os.path.join(home, "s.csv")
+        n = db.export_students_csv(path, filters={"o_course": "2"})
+        self.assertEqual(n, 2)
+        with open(path, encoding="utf-8-sig") as f:
+            content = f.read()
+        self.assertIn("Г", content)
+        self.assertNotIn("А;", content.splitlines()[1])  # курс 1 не попал
+
+
+class TestBackup(DbTestCase):
+    def test_backup_creates_valid_copy(self):
+        db.add_student({"o_surname": "Т", "o_name": "Т", "o_lastname": "Т",
+                        "o_course": "1", "o_group_name": "Г-1"})
+        dest_dir = tempfile.mkdtemp()
+        path = db.backup_db(dest_dir)
+        self.assertTrue(os.path.exists(path))
+        # копия — рабочая БД с теми же данными
+        conn = sqlite3.connect(path)
+        try:
+            n = conn.execute("SELECT COUNT(*) FROM students").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(n, 1)
+
+    def test_list_backups_sorted(self):
+        dest_dir = tempfile.mkdtemp()
+        p1 = db.backup_db(dest_dir)
+        os.utime(p1, (0, 0))                     # «старая» копия
+        p2 = db.backup_db(dest_dir)
+        items = db.list_backups(dest_dir)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["path"], p2)   # новые — первыми
+        self.assertGreater(items[0]["size"], 0)
+
+    def test_list_backups_missing_dir(self):
+        self.assertEqual(
+            db.list_backups(tempfile.mkdtemp()), [])
 
 
 class TestCollationFunctions(unittest.TestCase):

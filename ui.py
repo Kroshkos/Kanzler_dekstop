@@ -320,7 +320,9 @@ class StudentFormPage(BasePage):
 class StudentsListPage(BasePage):
     PAGE_SIZE = 25
 
-    # Колонки таблицы UI -> колонки БД (None — немасштабируемая колонка)
+    # Колонки таблицы UI -> колонки БД (расширенное представление:
+    # сортировка доступна по всем каноническим колонкам, в т.ч. дате
+    # рождения, гражданству, контактам и суммарному баллу).
     _COLUMN_KEYS = {
         "ID": "id",
         "Фамилия": "o_surname",
@@ -328,6 +330,11 @@ class StudentsListPage(BasePage):
         "Отчество": "o_lastname",
         "Курс": "o_course",
         "Группа": "o_group_name",
+        "Дата рождения": "o_date_of_birth",
+        "Гражданство": "o_citizenship",
+        "Телефон": "kontact_number",
+        "E-mail": "kontact_email",
+        "Суммарный балл": "da_summary_score",
     }
 
     def __init__(self, app: "App"):
@@ -338,6 +345,15 @@ class StudentsListPage(BasePage):
         self.search_field = ft.TextField(
             label="Поиск по фамилии / имени / группе", width=340,
             on_submit=lambda e: self._search())
+        # Точные фильтры по курсу и группе (значения — из самой БД)
+        self.course_filter = ft.Dropdown(
+            label="Курс", width=140, value="",
+            options=self._filter_options("o_course"),
+            on_select=lambda e: self._apply_filter())
+        self.group_filter = ft.Dropdown(
+            label="Группа", width=170, value="",
+            options=self._filter_options("o_group_name"),
+            on_select=lambda e: self._apply_filter())
         self.status_text = ft.Text("", size=13, color="grey")
         self.prev_button = ft.OutlinedButton("← Назад", on_click=self._prev_page)
         self.next_button = ft.OutlinedButton("Вперёд →", on_click=self._next_page)
@@ -358,6 +374,8 @@ class StudentsListPage(BasePage):
             ft.Row(
                 [
                     self.search_field,
+                    self.course_filter,
+                    self.group_filter,
                     ft.FilledButton("Найти", icon=ft.Icons.SEARCH,
                                     on_click=lambda e: self._search()),
                     ft.OutlinedButton("Сброс", on_click=lambda e: self._reset_search()),
@@ -381,6 +399,8 @@ class StudentsListPage(BasePage):
                                  icon=ft.Icons.SAVE_ALT, width=170),
                     _menu_button("Экспорт PDF", lambda e: self._export("pdf"),
                                  icon=ft.Icons.PICTURE_AS_PDF, width=170),
+                    _menu_button("Резервная копия", self._backup_db,
+                                 icon=ft.Icons.SAVE, width=170),
                     _menu_button("Назад", lambda e: self.go(lambda: KadriWorkPage(self.app)),
                                  icon=ft.Icons.ARROW_BACK, width=170),
                 ],
@@ -389,9 +409,34 @@ class StudentsListPage(BasePage):
         ]
         self._reload(update=False)
 
+    # Фильтры ------------------------------------------------------------------
+    @staticmethod
+    def _filter_options(column: str) -> list[ft.dropdown.Option]:
+        """Варианты выпадающего фильтра: «Все» + непустые значения колонки."""
+        options = [ft.dropdown.Option(key="", text="Все")]
+        try:
+            for v in db.distinct_values(column):
+                options.append(ft.dropdown.Option(key=v, text=v))
+        except Exception:
+            pass
+        return options
+
+    def _current_filters(self) -> dict:
+        """Активные точные фильтры {колонка: значение} (пустые не включаются)."""
+        filters = {}
+        if (self.course_filter.value or "").strip():
+            filters["o_course"] = self.course_filter.value.strip()
+        if (self.group_filter.value or "").strip():
+            filters["o_group_name"] = self.group_filter.value.strip()
+        return filters
+
+    def _apply_filter(self, e=None):
+        self.page_index = 0
+        self._reload()
+
     # Экспорт ----------------------------------------------------------------
     def _export(self, fmt: str, e=None):
-        """Выгрузка текущего списка (с учётом поиска) в csv/xlsx/pdf."""
+        """Выгрузка текущего списка (с учётом поиска/фильтров) в csv/xlsx/pdf."""
         import datetime
         import os
 
@@ -403,7 +448,8 @@ class StudentsListPage(BasePage):
             "pdf": db.export_students_pdf,
         }
         try:
-            n = exporters[fmt](path, self.search_field.value or "")
+            n = exporters[fmt](path, self.search_field.value or "",
+                               filters=self._current_filters())
             self.notify(f"Экспортировано {n} записей в {path}")
         except Exception as ex:
             self.status_text.value = f"Ошибка экспорта: {ex}"
@@ -435,7 +481,8 @@ class StudentsListPage(BasePage):
 
     def _next_page(self, e=None):
         # защита от ухода за последнюю страницу при гонке/изменении данных
-        total = db.count_students(self.search_field.value or "")
+        total = db.count_students(self.search_field.value or "",
+                                  filters=self._current_filters())
         if self.page_index < self._total_pages(total) - 1:
             self.page_index += 1
             self._reload()
@@ -446,12 +493,23 @@ class StudentsListPage(BasePage):
 
     def _reset_search(self, e=None):
         self.search_field.value = ""
+        self.course_filter.value = ""
+        self.group_filter.value = ""
         self._search()
 
     def _edit(self, student_id: int):
         def handler(e=None):
             self.go(lambda: StudentFormPage(self.app, student_id=student_id))
         return handler
+
+    # Резервная копия БД -------------------------------------------------------
+    def _backup_db(self, e=None):
+        try:
+            path = db.backup_db()
+            self.notify(f"Резервная копия создана: {path}")
+        except Exception as ex:
+            self.status_text.value = f"Ошибка создания резервной копии: {ex}"
+            self.flet_page.update()
 
     def _confirm_delete(self, student_id: int, full_name: str):
         def do_delete(e=None):
@@ -493,13 +551,22 @@ class StudentsListPage(BasePage):
         for s in students:
             full_name = " ".join(x for x in
                                  (s["o_surname"], s["o_name"], s["o_lastname"]) if x)
+
+            def _cell(value):
+                return ft.DataCell(ft.Text("" if value is None else str(value)))
+
             rows.append(ft.DataRow(cells=[
-                ft.DataCell(ft.Text(str(s["id"]))),
-                ft.DataCell(ft.Text(s["o_surname"] or "")),
-                ft.DataCell(ft.Text(s["o_name"] or "")),
-                ft.DataCell(ft.Text(s["o_lastname"] or "")),
-                ft.DataCell(ft.Text(str(s["o_course"] or ""))),
-                ft.DataCell(ft.Text(s["o_group_name"] or "")),
+                _cell(s["id"]),
+                _cell(s["o_surname"]),
+                _cell(s["o_name"]),
+                _cell(s["o_lastname"]),
+                _cell(s["o_course"]),
+                _cell(s["o_group_name"]),
+                _cell(s["o_date_of_birth"]),
+                _cell(s["o_citizenship"]),
+                _cell(s["kontact_number"]),
+                _cell(s["kontact_email"]),
+                _cell(s["da_summary_score"]),
                 ft.DataCell(ft.Row([
                     ft.IconButton(icon=ft.Icons.EDIT, tooltip="Редактировать",
                                   on_click=self._edit(s["id"])),
@@ -510,7 +577,12 @@ class StudentsListPage(BasePage):
         self.table.rows = rows
         first = self.page_index * self.PAGE_SIZE + 1 if total else 0
         last = min(total, (self.page_index + 1) * self.PAGE_SIZE)
-        self.status_text.value = f"Всего записей: {total}."
+        active_filters = self._current_filters()
+        filter_note = (" Фильтры: "
+                       + ", ".join(f"{db.FIELD_LABELS.get(k, k)}={v}"
+                                   for k, v in active_filters.items())
+                       + ".") if active_filters else ""
+        self.status_text.value = f"Всего записей: {total}." + filter_note
         self.page_info.value = (f"Страница {self.page_index + 1} из {pages}"
                                 f" (записи {first}–{last})") if total else "Нет записей"
         self.prev_button.disabled = self.page_index <= 0

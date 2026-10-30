@@ -188,7 +188,16 @@ def create_user(username: str, password: str) -> bool:
 # ---------------------------------------------------------------------------
 # Студенты
 # ---------------------------------------------------------------------------
-SORTABLE_COLUMNS = set(STUDENT_COLUMNS)  # любые канонические колонки (кроме id)
+SORTABLE_COLUMNS = set(STUDENT_COLUMNS)  # любые канонические колонки (включая id)
+
+# Колонки, доступные для сортировки в списке студентов (UI).
+# Расширенное представление: помимо базовых колонок списка — дата рождения,
+# гражданство, контакты и суммарный балл поступления.
+LIST_SORTABLE_COLUMNS = [
+    "id", "o_surname", "o_name", "o_lastname", "o_course", "o_group_name",
+    "o_date_of_birth", "o_citizenship", "kontact_number", "kontact_email",
+    "da_summary_score",
+]
 
 
 def _clean_student_data(data: dict) -> dict:
@@ -340,9 +349,40 @@ def _fold(expr: str) -> str:
     return f"REPLACE(lower_ru({expr}), 'ё', 'е')"
 
 
+def _fold_param(expr: str) -> str:
+    """Свёртка параметризованного значения (?) к тому же порядку, что и _fold.
+
+    При доступном ICU выражение вида `?` получает COLLATE — тогда значение
+    из Python сравнивается «по-человечески» без явной транслитерации.
+    Без ICU — тот же lower_ru+ё->е.
+    """
+    if _USE_ICU:
+        return f"{expr} COLLATE {sorting._COLLATION_NAME}"
+    return f"REPLACE(lower_ru({expr}), 'ё', 'е')"
+
+
 def _lower_ru(text):
     """Полное Unicode-приведение к нижнему регистру (включая кириллицу)."""
     return "" if text is None else str(text).lower().replace("Ё", "е").replace("ё", "е")
+
+
+def _build_filters(filters: dict | None):
+    """Точные (регистронезависимые) условия WHERE по каноническим колонкам.
+
+    Используется фильтрами «Курс»/«Группа» в UI. Значения параметризуются,
+    имена колонок берутся только из whitelist STUDENT_COLUMNS — инъекции
+    исключены. Пустые значения игнорируются. Возвращает (sql, params).
+    """
+    conds: list[str] = []
+    params: list = []
+    for key, value in (filters or {}).items():
+        if key not in SORTABLE_COLUMNS or key == "id":
+            continue
+        if value is None or str(value).strip() == "":
+            continue
+        conds.append(f"{_fold(key)} = {_fold_param('?')}")
+        params.append(str(value).strip())
+    return " AND ".join(conds), tuple(params)
 
 
 def _build_search_cond(search: str):
@@ -355,6 +395,9 @@ def _build_search_cond(search: str):
     like = f"%{_lower_ru(search.strip())}%"
     concat = ("o_surname || ' ' || o_name || ' ' || COALESCE(o_lastname, '')"
               " || ' ' || COALESCE(o_group_name, '')")
+    if _USE_ICU:
+        # параметр тоже нужно свернуть к тому же collation-порядку
+        return f"{_fold(concat)} LIKE ? COLLATE {sorting._COLLATION_NAME}", (like,)
     return f"{_fold(concat)} LIKE ?", (like,)
 
 
@@ -367,10 +410,13 @@ def _build_order_by(sort_by: str | None, sort_desc: bool) -> str:
     * INTEGER-колонки — численно, NULL-ы всегда в конце (и при ASC, и DESC);
     *sortable id как финальный tie-breaker для стабильной пагинации.
     """
-    if sort_by not in SORTABLE_COLUMNS or sort_by == "id":
+    if sort_by not in SORTABLE_COLUMNS:
         return "ORDER BY o_surname, o_name, id"
     direction = "DESC" if sort_desc else "ASC"
     nulls = "FIRST" if sort_desc else "LAST"
+    if sort_by == "id":
+        # сортировка по номеру записи; NULL у id невозможен
+        return f"ORDER BY id {direction}"
     if sort_by in _INTEGER_FIELDS:
         # NULL-ы всегда в конце (и при ASC, и при DESC): флаг IS NULL — первым
         expr = f"{sort_by} IS NULL, {sort_by}"
@@ -384,24 +430,46 @@ def _build_order_by(sort_by: str | None, sort_desc: bool) -> str:
     return f"ORDER BY {expr} {direction} NULLS {nulls}, id"
 
 
+def _prepare_conn(conn: sqlite3.Connection) -> None:
+    """Регистрирует на соединении вспомогательные функции/коллации."""
+    sorting.register_collation(conn)
+    # lower_ru нужна и без ICU (складка ORDER BY/LIKE), и с ICU
+    # (точная фильтрация _build_filters сравнивает через _lower_ru(?)).
+    conn.create_function("lower_ru", 1, _lower_ru)
+
+
+def _build_where(search: str, filters: dict | None):
+    """Общее WHERE для get_students/count_students (поиск + точные фильтры)."""
+    conds: list[str] = []
+    params: list = []
+    if search and search.strip():
+        cond, p = _build_search_cond(search)
+        conds.append(cond)
+        params.extend(p)
+    filt_sql, filt_params = _build_filters(filters)
+    if filt_sql:
+        conds.append(filt_sql)
+        params.extend(filt_params)
+    return (" WHERE " + " AND ".join(conds)) if conds else "", tuple(params)
+
+
 def get_students(search: str = "", limit: int | None = None,
                  offset: int = 0, sort_by: str | None = None,
-                 sort_desc: bool = False) -> list[sqlite3.Row]:
+                 sort_desc: bool = False,
+                 filters: dict | None = None) -> list[sqlite3.Row]:
     """Список студентов; при search фильтрует по ФИО/группе (безопасно).
 
     limit=None — без ограничения выборки; иначе не более `limit` записей,
     начиная со смещения `offset` (для пагинации).
     sort_by/sort_desc — сортировка по канонической колонке (см. _build_order_by).
+    filters — точные регистронезависимые фильтры {колонка: значение}
+    (например {"o_course": "2", "o_group_name": "А-12"}).
     """
     with connect_to_db() as conn:
-        sorting.register_collation(conn)
-        if not _USE_ICU:
-            conn.create_function("lower_ru", 1, _lower_ru)
+        _prepare_conn(conn)
         sql = "SELECT * FROM students"
-        params: tuple = ()
-        if search and search.strip():
-            cond, params = _build_search_cond(search)
-            sql += f" WHERE {cond}"
+        where, params = _build_where(search, filters)
+        sql += where
         sql += " " + _build_order_by(sort_by, sort_desc)
         if limit is not None:
             sql += " LIMIT ? OFFSET ?"
@@ -409,17 +477,30 @@ def get_students(search: str = "", limit: int | None = None,
         return conn.execute(sql, params).fetchall()
 
 
-def count_students(search: str = "") -> int:
-    """Число студентов, удовлетворяющих условию поиска."""
+def count_students(search: str = "", filters: dict | None = None) -> int:
+    """Число студентов, удовлетворяющих поиску и точным фильтрам."""
     with connect_to_db() as conn:
-        if not _USE_ICU:
-            conn.create_function("lower_ru", 1, _lower_ru)
-        if search and search.strip():
-            cond, params = _build_search_cond(search)
-            return conn.execute(
-                f"SELECT COUNT(*) FROM students WHERE {cond}", params
-            ).fetchone()[0]
-        return conn.execute("SELECT COUNT(*) FROM students").fetchone()[0]
+        _prepare_conn(conn)
+        where, params = _build_where(search, filters)
+        return conn.execute(
+            f"SELECT COUNT(*) FROM students{where}", params).fetchone()[0]
+
+
+def distinct_values(column: str) -> list[str]:
+    """Отсортированные непустые значения колонки (для выпадающих фильтров).
+
+    Колонка проверяется по whitelist STUDENT_COLUMNS; возвращаются строки.
+    """
+    if column not in SORTABLE_COLUMNS or column == "id":
+        raise ValueError(f"Неизвестная колонка: {column!r}")
+    with connect_to_db() as conn:
+        _prepare_conn(conn)
+        order = _fold(column)
+        rows = conn.execute(
+            f"SELECT DISTINCT CAST({column} AS TEXT) AS v FROM students "
+            f"WHERE {column} IS NOT NULL AND TRIM(CAST({column} AS TEXT)) != '' "
+            f"ORDER BY {order}").fetchall()
+    return [r["v"] for r in rows]
 
 
 def get_student(student_id: int):
@@ -445,11 +526,12 @@ CSV_EXPORT_COLUMNS = [
 ]
 
 
-def export_students_csv(path: str, search: str = "") -> int:
-    """Выгружает студентов (с учётом поиска) в CSV; возвращает число строк."""
+def export_students_csv(path: str, search: str = "",
+                        filters: dict | None = None) -> int:
+    """Выгружает студентов (с учётом поиска/фильтров) в CSV; возвращает число строк."""
     import csv
 
-    rows = get_students(search)
+    rows = get_students(search, filters=filters)
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f, delimiter=";")
         # FIELD_LABELS определён ниже в этом модуле — обращение во время вызова
@@ -460,17 +542,68 @@ def export_students_csv(path: str, search: str = "") -> int:
     return len(rows)
 
 
-def export_students_xlsx(path: str, search: str = "") -> int:
-    """Выгружает студентов (с учётом поиска) в XLSX; возвращает число строк."""
+def export_students_xlsx(path: str, search: str = "",
+                         filters: dict | None = None) -> int:
+    """Выгружает студентов (с учётом поиска/фильтров) в XLSX; возвращает число строк."""
     import export
-    return export.export_students_xlsx(path, get_students(search))
+    return export.export_students_xlsx(path, get_students(search, filters=filters))
 
 
 def export_students_pdf(path: str, search: str = "",
-                        title: str = "Список студентов") -> int:
-    """Выгружает студентов (с учётом поиска) в PDF; возвращает число строк."""
+                        title: str = "Список студентов",
+                        filters: dict | None = None) -> int:
+    """Выгружает студентов (с учётом поиска/фильтров) в PDF; возвращает число строк."""
     import export
-    return export.export_students_pdf(path, get_students(search), title)
+    return export.export_students_pdf(
+        path, get_students(search, filters=filters), title)
+
+
+# ---------------------------------------------------------------------------
+# Резервные копии БД
+# ---------------------------------------------------------------------------
+BACKUP_SUBDIR = "backups"
+
+
+def backup_db(dest_dir: str | None = None) -> str:
+    """Создаёт резервную копию файла БД через sqlite3 «Online Backup API».
+
+    Копия консистентна даже при открытых транзакциях (в отличие от простого
+    копирования файла). Файл сохраняется в <dest_dir>/kanzler_<UTC>.db
+    (по умолчанию — подпапка backups рядом с БД). Возвращает путь к копии.
+    """
+    from datetime import datetime, timezone
+
+    dest_dir = dest_dir or os.path.join(BASE_DIR, BACKUP_SUBDIR)
+    os.makedirs(dest_dir, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    dest_path = os.path.join(dest_dir, f"kanzler_{stamp}.db")
+
+    source = connect_to_db()
+    try:
+        target = sqlite3.connect(dest_path)
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+    finally:
+        source.close()
+    return dest_path
+
+
+def list_backups(dest_dir: str | None = None) -> list[dict]:
+    """Информация о существующих резервных копиях (по убыванию времени)."""
+    dest_dir = dest_dir or os.path.join(BASE_DIR, BACKUP_SUBDIR)
+    if not os.path.isdir(dest_dir):
+        return []
+    items = []
+    for name in os.listdir(dest_dir):
+        if name.startswith("kanzler_") and name.endswith(".db"):
+            full = os.path.join(dest_dir, name)
+            stat = os.stat(full)
+            items.append({"name": name, "path": full,
+                          "size": stat.st_size, "mtime": stat.st_mtime})
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return items
 
 
 # ---------------------------------------------------------------------------
