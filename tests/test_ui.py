@@ -561,11 +561,13 @@ class TestStudentsListPage(UiTestCase):
         if os.path.isdir(backups_dir):
             shutil.rmtree(backups_dir)              # гарантируем отсутствие копий
         self.assertEqual(db.list_backups(), [])
-        page_obj = ui.StudentsListPage(self.app)
+        # _create_page очищает счётчик диалогов после конструктора страницы:
+        # иначе уведомление самого теста смешивается с «остатками» от setUp
+        page_obj = self._create_page()
         btn = self._find_button_by_text(page_obj.controls, "Восстановить из копии")
         before = len(self.app.page.dialogs)
         btn.on_click(None)
-        self.assertEqual(len(self.app.page.dialogs), before)  # диалога нет
+        self.assertEqual(len(self.app.page.dialogs), before)  # диалога выбора нет
         snackbars = _texts_of_snackbars(self.app.page)[before:]
         self.assertTrue(any("не найдены" in s for s in snackbars))
 
