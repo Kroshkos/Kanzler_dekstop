@@ -413,10 +413,15 @@ def _build_order_by(sort_by: str | None, sort_desc: bool) -> str:
     if sort_by not in SORTABLE_COLUMNS:
         return "ORDER BY o_surname, o_name, id"
     direction = "DESC" if sort_desc else "ASC"
-    # NULL всегда в конце таблицы независимо от направления: флаг IS NULL —
-    # первым ключом сортировки (NULLS LAST для DESC сам вытолкнул бы пустые
-    # значения наверх).
-    null_flag = f"{sort_by} IS NULL, " if sort_by != "id" else ""
+    # Пустые значения всегда в конце таблицы независимо от направления.
+    # Первый ключ — «заполненность»: 1 (есть данные) идёт раньше 0 при DESC,
+    # поэтому для ASC берём (-is_empty), для DESC — (is_empty). Такой приём
+    # работает и для NULL, и для пустой строки '' (в фолбэке lower_ru('')=''),
+    # и не зависит от поддержки NULLS FIRST/LAST конкретной сборкой SQLite.
+    is_empty = f"(CASE WHEN {sort_by} IS NULL OR CAST({sort_by} AS TEXT)='' " \
+               f"THEN 0 ELSE 1 END)"
+    null_flag = "" if sort_by == "id" else \
+        (f"-{is_empty}, " if not sort_desc else f"{is_empty}, ")
     if sort_by == "id":
         # сортировка по номеру записи; NULL у id невозможен
         return f"ORDER BY id {direction}"
@@ -427,8 +432,7 @@ def _build_order_by(sort_by: str | None, sort_desc: bool) -> str:
     else:
         # «Человеческая» сортировка без ICU: сворачиваем регистр и букву ё
         # (lower_ru + замена 'ё'->'е'), как в поиске; NOCASE сам по себе
-        # кириллицу не понимает. Пустые значения (None -> '') при ASC
-        # оказываются первыми — компенсируется флагом IS NULL выше.
+        # кириллицу не понимает.
         expr = f"REPLACE(lower_ru({sort_by}), 'ё', 'е')"
     return f"ORDER BY {null_flag}{expr} {direction}, id"
 

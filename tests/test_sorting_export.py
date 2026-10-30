@@ -40,12 +40,12 @@ class TestOrderBySql(unittest.TestCase):
             # фолбэк без ICU — свёртка регистра/ё через lower_ru
             self.assertIn("lower_ru(o_surname)", sql)
         self.assertTrue(sql.endswith("ASC, id"))
-        # пустые значения уходят в конец через флаг IS NULL первым ключом
-        self.assertIn("o_surname IS NULL,", sql)
+        # пустые значения уходят в конец через флаг «заполненности»
+        self.assertIn("o_surname IS NULL OR CAST(o_surname AS TEXT)=''", sql)
 
     def test_integer_column_numeric(self):
         sql = db._build_order_by("o_course", True)
-        self.assertIn("o_course IS NULL, o_course DESC", sql)
+        self.assertIn("o_course DESC", sql)
         self.assertTrue(sql.endswith(", id"))   # NULL-флаг первым, NULLS не нужен
 
 

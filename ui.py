@@ -515,26 +515,35 @@ class StudentsListPage(BasePage):
             self.flet_page.update()
 
     def _confirm_delete(self, student_id: int, full_name: str):
-        def do_delete(e=None):
-            try:
-                db.delete_student(student_id)
-                self.notify(f"Студент {full_name} (id {student_id}) удалён.")
-            except Exception as ex:
-                self.status_text.value = f"Ошибка удаления: {ex}"
-            self.flet_page.close(dialog)
-            self._reload()
+        """Возвращает обработчик клика по иконке удаления.
 
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("Подтверждение удаления"),
-            content=ft.Text(f"Удалить запись «{full_name}» (id {student_id})?"),
-            actions=[
-                ft.TextButton("Отмена", on_click=lambda e: self.flet_page.close(dialog)),
-                ft.FilledButton("Удалить", icon=ft.Icons.DELETE, on_click=do_delete),
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        self.flet_page.show_dialog(dialog)
+        ВАЖНО: сам диалог показывается только при НАЖАТИИ. Если бы мы
+        вызывали show_dialog здесь (на этапе построения строк таблицы),
+        каждое обновление списка показывало бы модальное окно.
+        """
+        def handler(e=None):
+            def do_delete(ev=None):
+                try:
+                    db.delete_student(student_id)
+                    msg = f"Студент {full_name} (id {student_id}) удалён."
+                except Exception as ex:
+                    msg = f"Ошибка удаления: {ex}"
+                self.flet_page.close(dialog)
+                self._reload(update=False)
+                self.notify(msg)
+
+            dialog = ft.AlertDialog(
+                modal=True,
+                title=ft.Text("Подтверждение удаления"),
+                content=ft.Text(f"Удалить запись «{full_name}» (id {student_id})?"),
+                actions=[
+                    ft.TextButton("Отмена", on_click=lambda ev: self.flet_page.close(dialog)),
+                    ft.FilledButton("Удалить", icon=ft.Icons.DELETE, on_click=do_delete),
+                ],
+                actions_alignment=ft.MainAxisAlignment.END,
+            )
+            self.flet_page.show_dialog(dialog)
+        return handler
 
     def _reload(self, e=None, update: bool = True):
         search = self.search_field.value or ""

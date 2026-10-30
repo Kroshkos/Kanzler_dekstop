@@ -250,9 +250,18 @@ class TestStudentsListPage(UiTestCase):
         first = page_obj.table.rows[0].cells[6].content.value
         self.assertEqual(first, "2001-05-04")     # у остальных дата пуста
 
+        # повторный клик по ДРУГОЙ колонке — новый ключ (ASC);
+        # Flet шлёт sort_ascending=False, т.к. предыдущая сортировка была ASC
         Ev.sort_ascending = False
         page_obj._make_sorter("da_summary_score")(Ev())
         self.assertEqual(page_obj.sort_by, "da_summary_score")
+        self.assertFalse(page_obj.sort_desc)      # первый клик — всегда ASC
+        first = page_obj.table.rows[0].cells[10].content.value
+        self.assertEqual(first, "")               # пустые значения в конце при ASC
+        # второй клик по той же колонке — реверс (Flet шлёт sort_ascending=True,
+        # т.к. перед кликом table.sort_ascending был False)
+        Ev.sort_ascending = True
+        page_obj._make_sorter("da_summary_score")(Ev())
         self.assertTrue(page_obj.sort_desc)
         first = page_obj.table.rows[0].cells[10].content.value
         self.assertEqual(first, "250")             # DESC — максимум первым
@@ -290,7 +299,9 @@ class TestStudentsListPage(UiTestCase):
         def _find_button(controls):
             for c in controls:
                 if isinstance(c, ft.FilledButton):
-                    if getattr(c.content, "value", None) == "Резервная копия":
+                    # content у FilledButton — обычная строка (не ft.Text)
+                    text = getattr(c.content, "value", c.content)
+                    if text == "Резервная копия":
                         return c
                 for attr in ("controls",):
                     inner = getattr(c, attr, None)
