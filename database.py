@@ -38,6 +38,9 @@ _NOT_NULL_FIELDS = NOT_NULL_STUDENT_FIELDS
 # Числовые поля — единый источник правды в db_schema.INTEGER_FIELDS.
 _INTEGER_FIELDS = INTEGER_FIELDS
 
+_USE_ICU = sorting.has_icu()   # PyICU опционален: без него фолбэк lower_ru
+
+
 # Параметры хеширования паролей. Поддерживаются два формата stored-значения:
 #   новый:  pbkdf2_sha256$<итерации>$<соль hex>$<хеш hex>
 #   старый: <соль hex>$<хеш hex>         (100 000 итераций, для совместимости)
@@ -45,9 +48,16 @@ PBKDF2_ITERATIONS = 600_000
 
 
 def connect_to_db() -> sqlite3.Connection:
-    """Возвращает соединение с row_factory=sqlite3.Row."""
+    """Возвращает соединение с row_factory=sqlite3.Row.
+
+    Если PyICU недоступен, на каждом соединении регистрируется Python-функция
+    lower_ru (полный Unicode-lower для кириллицы) — она используется в поиске
+    и «человеческой» сортировке (ORDER BY).
+    """
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    if not _USE_ICU:
+        conn.create_function("lower_ru", 1, _lower_ru)
     return conn
 
 
@@ -318,9 +328,6 @@ def _collation_nocase(locale: str) -> bool:
     return sorting.has_icu()
 
 
-_USE_ICU = _collation_nocase("ru")
-
-
 def _fold(expr: str) -> str:
     """SQL-выражение для регистро/ё-независимого сравнения текста.
 
@@ -357,8 +364,7 @@ def _build_order_by(sort_by: str | None, sort_desc: bool) -> str:
     * TEXT-колонки сортируются «по-человечески»: при доступном PyICU через
       COLLATE ru_human, иначе встроенной коллацией NOCASE (для латиницы)
       либо BINARY;
-    * INTEGER-колонки — численно;
-    * NULL всегда в конце (ASC) / в начале (DESC);
+    * INTEGER-колонки — численно, NULL-ы всегда в конце (и при ASC, и DESC);
     *sortable id как финальный tie-breaker для стабильной пагинации.
     """
     if sort_by not in SORTABLE_COLUMNS or sort_by == "id":
@@ -366,12 +372,15 @@ def _build_order_by(sort_by: str | None, sort_desc: bool) -> str:
     direction = "DESC" if sort_desc else "ASC"
     nulls = "FIRST" if sort_desc else "LAST"
     if sort_by in _INTEGER_FIELDS:
+        # NULL-ы всегда в конце (и при ASC, и при DESC): флаг IS NULL — первым
         expr = f"{sort_by} IS NULL, {sort_by}"
+    elif _USE_ICU:
+        expr = f"{sort_by} COLLATE {sorting._COLLATION_NAME}"
     else:
-        if _USE_ICU:
-            expr = f"{sort_by} COLLATE {sorting._COLLATION_NAME}"
-        else:
-            expr = f"{sort_by} COLLATE NOCASE"
+        # «Человеческая» сортировка без ICU: сворачиваем регистр и букву ё
+        # (lower_ru + замена 'ё'->'е'), как в поиске; NOCASE сам по себе
+        # кириллицу не понимает.
+        expr = f"REPLACE(lower_ru({sort_by}), 'ё', 'е')"
     return f"ORDER BY {expr} {direction} NULLS {nulls}, id"
 
 

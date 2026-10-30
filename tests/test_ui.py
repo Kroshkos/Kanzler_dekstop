@@ -1,0 +1,320 @@
+"""Интеграционные UI-тесты приложения «Канцлер».
+
+Flet-контролы создаются настоящие (ft.TextField, ft.DataTable и т.д.), но
+добавлять их на реальную страницу не нужно — достаточно фейкового ft.Page,
+который перехватывает show_dialog/close/update. Так проверяется связка
+«обработчик UI -> слой БД -> состояние контролов» без GUI.
+
+Запуск:  python -m unittest discover tests  (из корня проекта)
+"""
+
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import flet as ft               # noqa: E402
+import database as db           # noqa: E402
+import ui                       # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_database import DbTestCase  # noqa: E402
+
+
+class FakePage:
+    """Минимальная замена ft.Page для headless-тестов."""
+
+    def __init__(self):
+        self.dialogs = []          # показанные диалоги/SnackBar'ы
+        self.closed = []           # закрытые диалоги
+        self.updates = 0
+        self.title = ""
+        self.padding = 0
+        self.horizontal_alignment = None
+        self.vertical_alignment = None
+        self.theme_mode = None
+        self.controls = []
+
+    def update(self):
+        self.updates += 1
+
+    def show_dialog(self, dialog):
+        self.dialogs.append(dialog)
+
+    def close(self, dialog=None):
+        self.closed.append(dialog)
+
+    def clean(self):
+        self.controls = []
+
+    def add(self, *controls):
+        self.controls.extend(controls)
+
+
+class FakeApp:
+    """Подмена App: хранит страницу/сессию, пишет последние показанные страницы."""
+
+    def __init__(self):
+        self.page = FakePage()
+        self.logged_in = False
+        self.username = None
+        self.shown = []            # список показанных BasePage
+
+    def show(self, page_obj):
+        self.shown.append(page_obj)
+        return page_obj
+
+
+def _texts_of_snackbars(fake_page):
+    out = []
+    for d in fake_page.dialogs:
+        if isinstance(d, ft.SnackBar):
+            t = d.content
+            out.append(t.value if isinstance(t, ft.Text) else str(t))
+    return out
+
+
+class UiTestCase(DbTestCase):
+    BASE = {"o_surname": "Иванов", "o_name": "Иван",
+            "o_lastname": "Иванович", "o_course": "2", "o_group_name": "А-101"}
+
+    def fill_form(self, form):
+        """Заполняет форму валидными значениями.
+
+        Обязательные колонки получают значения из BASE (или безопасный
+        дефолт), необязательные остаются пустыми — как на реальной форме.
+        """
+        defaults = {"o_age": "19"}
+        for column, field in form.fields.items():
+            if column in self.BASE:
+                field.value = str(self.BASE[column])
+            elif column in db._NOT_NULL_FIELDS and column in defaults:
+                field.value = defaults[column]
+            else:
+                field.value = ""
+
+    def make_app(self):
+        app = FakeApp()
+        return app
+
+
+class TestLoginPage(UiTestCase):
+    def setUp(self):
+        super().setUp()
+        self.app = self.make_app()
+        self.login = ui.LoginPage(self.app)
+
+    def test_login_success(self):
+        self.login.username.value = "admin"
+        self.login.password.value = "admin"
+        self.login._login()
+        self.assertTrue(self.app.logged_in)
+        self.assertEqual(self.app.username, "admin")
+        self.assertIsInstance(self.app.shown[-1], ui.MenuPage)
+
+    def test_login_empty_fields(self):
+        self.login.username.value = ""
+        self.login.password.value = ""
+        self.login._login()
+        self.assertEqual(self.login.error_text.value, "Заполните все поля")
+        self.assertFalse(self.app.logged_in)
+        self.assertEqual(self.app.shown, [])
+
+    def test_login_wrong_password(self):
+        self.login.username.value = "admin"
+        self.login.password.value = "nope"
+        self.login._login()
+        self.assertEqual(self.login.error_text.value,
+                         "Неверное имя пользователя или пароль")
+        self.assertFalse(self.app.logged_in)
+
+
+class TestMenuPage(UiTestCase):
+    def test_count_and_logout(self):
+        db.add_student(dict(self.BASE))
+        app = self.make_app()
+        app.logged_in = True
+        app.username = "admin"
+        menu = ui.MenuPage(app)
+        self.assertIn("Всего курсантов в базе: 1", menu.count_text.value)
+        menu._logout()
+        self.assertFalse(app.logged_in)
+        self.assertIsNone(app.username)
+        self.assertIsInstance(app.shown[-1], ui.LoginPage)
+
+
+class TestChangePasswordPage(UiTestCase):
+    def setUp(self):
+        super().setUp()
+        self.app = self.make_app()
+        self.app.username = "admin"
+        self.page_obj = ui.ChangePasswordPage(self.app)
+
+    def test_mismatch_shows_error(self):
+        self.page_obj.old_password.value = "admin"
+        self.page_obj.new_password.value = "newpass"
+        self.page_obj.repeat_password.value = "other"
+        self.page_obj._submit()
+        self.assertIn("Пароли не совпадают", self.page_obj.error_text.value)
+        self.assertFalse(self.app.shown)   # навигации не было
+
+    def test_short_password_rejected(self):
+        self.page_obj.old_password.value = "admin"
+        self.page_obj.new_password.value = "ab"
+        self.page_obj.repeat_password.value = "ab"
+        self.page_obj._submit()
+        self.assertIn("не короче 4", self.page_obj.error_text.value)
+
+    def test_wrong_current_password(self):
+        self.page_obj.old_password.value = "wrong"
+        self.page_obj.new_password.value = "abcd"
+        self.page_obj.repeat_password.value = "abcd"
+        self.page_obj._submit()
+        self.assertIn("Текущий пароль указан неверно",
+                      self.page_obj.error_text.value)
+
+    def test_success_changes_password(self):
+        self.page_obj.old_password.value = "admin"
+        self.page_obj.new_password.value = "s3cret"
+        self.page_obj.repeat_password.value = "s3cret"
+        self.page_obj._submit()
+        self.assertTrue(db.check_user("admin", "s3cret"))
+        self.assertFalse(db.check_user("admin", "admin"))
+        self.assertIsInstance(self.app.shown[-1], ui.MenuPage)
+
+
+class TestStudentFormPage(UiTestCase):
+    def test_save_full_form_creates_row(self):
+        app = self.make_app()
+        form = ui.StudentFormPage(app)
+        self.fill_form(form)
+        form._save()
+        rows = db.get_students()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["o_surname"], "Иванов")
+        self.assertIsInstance(app.shown[-1], ui.StudentsListPage)
+
+    def test_invalid_age_shows_errors_no_row(self):
+        app = self.make_app()
+        form = ui.StudentFormPage(app)
+        self.fill_form(form)
+        form.fields["o_age"].value = "abc"
+        form._save()
+        self.assertIn("возраст", form.error_text.value.lower())
+        self.assertEqual(db.get_student_count(), 0)
+        self.assertEqual(app.shown, [])
+
+    def test_edit_prefills_and_updates(self):
+        sid = db.add_student(dict(self.BASE))
+        app = self.make_app()
+        form = ui.StudentFormPage(app, student_id=sid)
+        self.assertEqual(form.fields["o_surname"].value, "Иванов")
+        form.fields["o_group_name"].value = "Б-202"
+        form._save()
+        self.assertEqual(db.get_student(sid)["o_group_name"], "Б-202")
+
+
+class TestStudentsListPage(UiTestCase):
+    def setUp(self):
+        super().setUp()
+        self.app = self.make_app()
+        for surname in ("Яковлев", "иванов", "Абрамов"):
+            db.add_student(dict(self.BASE, o_surname=surname))
+
+    def test_rows_rendered(self):
+        page_obj = ui.StudentsListPage(self.app)
+        self.assertEqual(len(page_obj.table.rows), 3)
+        self.assertIn("Всего записей: 3", page_obj.status_text.value)
+
+    def test_sort_click_toggles_and_resets_page(self):
+        page_obj = ui.StudentsListPage(self.app)
+        page_obj.page_index = 1                     # искусственно «ушли» вперёд
+
+        class Ev:  # событие on_sort из Flet
+            sort_ascending = True
+        page_obj._make_sorter("o_surname")(Ev())
+        self.assertEqual(page_obj.sort_by, "o_surname")
+        self.assertFalse(page_obj.sort_desc)
+        self.assertEqual(page_obj.page_index, 0)    # сброс страницы
+        first = page_obj.table.rows[0].cells[1].content.value
+        self.assertEqual(first, "Абрамов")
+
+        Ev.sort_ascending = False                   # второй клик — реверс
+        page_obj._make_sorter("o_surname")(Ev())
+        self.assertTrue(page_obj.sort_desc)
+        first = page_obj.table.rows[0].cells[1].content.value
+        self.assertEqual(first, "Яковлев")
+
+    def test_pagination_next_prev(self):
+        for i in range(30):
+            db.add_student(dict(self.BASE, o_surname=f"Ф{i:03d}"))
+        page_obj = ui.StudentsListPage(self.app)   # всего 33 записи (3 + 30)
+        self.assertEqual(len(page_obj.table.rows), page_obj.PAGE_SIZE)
+        page_obj._next_page()
+        self.assertEqual(page_obj.page_index, 1)
+        self.assertEqual(len(page_obj.table.rows), 33 - page_obj.PAGE_SIZE)
+        page_obj._next_page()                       # за последней страницей
+        self.assertEqual(page_obj.page_index, 1)
+        page_obj._prev_page()
+        self.assertEqual(page_obj.page_index, 0)
+
+    def test_search_filters_rows(self):
+        page_obj = ui.StudentsListPage(self.app)
+        page_obj.search_field.value = "абрам"
+        page_obj._search()
+        self.assertEqual(len(page_obj.table.rows), 1)
+        self.assertEqual(page_obj.table.rows[0].cells[1].content.value,
+                         "Абрамов")
+        page_obj._reset_search(None)
+        self.assertEqual(len(page_obj.table.rows), 3)
+
+    def test_export_csv_xlsx_pdf_to_tmp_home(self):
+        home = tempfile.mkdtemp()
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = home
+        try:
+            page_obj = ui.StudentsListPage(self.app)
+            for fmt, ext in (("csv", ".csv"), ("xlsx", ".xlsx"),
+                             ("pdf", ".pdf")):
+                page_obj._export(fmt)
+            files = sorted(os.listdir(home))
+            self.assertEqual(len(files), 3)
+            self.assertTrue(all(f.endswith(e) for f, e in
+                                zip(sorted(files), sorted(ext for _, ext in
+                                                        [("c", ".csv"),
+                                                         ("x", ".xlsx"),
+                                                         ("p", ".pdf")]))))
+            snackbars = _texts_of_snackbars(self.app.page)
+            self.assertEqual(len(snackbars), 3)
+            self.assertTrue(all("Экспортировано 3" in s for s in snackbars))
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+
+    def test_delete_requires_confirmation_then_removes(self):
+        page_obj = ui.StudentsListPage(self.app)
+        sid = db.get_students()[0]["id"]
+        page_obj._confirm_delete(sid, "Кто-то")
+        dialog = self.app.page.dialogs[-1]
+        self.assertIsInstance(dialog, ft.AlertDialog)
+        self.assertIn("Подтверждение", dialog.title.value)
+        # кнопка «Удалить» — последняя в actions
+        delete_btn = dialog.actions[-1]
+        delete_btn.on_click(None)
+        self.assertIsNone(db.get_student(sid))
+        self.assertEqual(len(page_obj.table.rows), 2)
+
+    def test_cancel_does_not_delete(self):
+        page_obj = ui.StudentsListPage(self.app)
+        sid = db.get_students()[0]["id"]
+        page_obj._confirm_delete(sid, "Кто-то")
+        dialog = self.app.page.dialogs[-1]
+        cancel_btn = dialog.actions[0]
+        cancel_btn.on_click(None)
+        self.assertIsNotNone(db.get_student(sid))
+        self.assertIn(dialog, self.app.page.closed)
+
+
+if __name__ == "__main__":
+    unittest.main()
