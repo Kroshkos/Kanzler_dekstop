@@ -565,10 +565,12 @@ class TestStudentsListPage(UiTestCase):
         # иначе уведомление самого теста смешивается с «остатками» от setUp
         page_obj = self._create_page()
         btn = self._find_button_by_text(page_obj.controls, "Восстановить из копии")
-        before = len(self.app.page.dialogs)
+        self.app.page.dialogs.clear()   # фиксируем состояние ТОЛЬКО на время клика
         btn.on_click(None)
-        self.assertEqual(len(self.app.page.dialogs), before)  # диалога выбора нет
-        snackbars = _texts_of_snackbars(self.app.page)[before:]
+        new_dialogs = [d for d in self.app.page.dialogs
+                       if not isinstance(d, ft.SnackBar)]
+        self.assertEqual(new_dialogs, [])          # диалог выбора НЕ показан
+        snackbars = _texts_of_snackbars(self.app.page)
         self.assertTrue(any("не найдены" in s for s in snackbars))
 
 
