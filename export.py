@@ -22,14 +22,15 @@ XLSX_PDF_COLUMNS = [
 ]
 
 
-def _headers():
+def _headers(columns=None):
     import database as db
-    return ["№" if c == "id" else db.FIELD_LABELS.get(c, c)
-            for c in XLSX_PDF_COLUMNS]
+    cols = list(columns) if columns else XLSX_PDF_COLUMNS
+    return ["№" if c == "id" else db.FIELD_LABELS.get(c, c) for c in cols]
 
 
-def _row_values(row):
-    return ["" if row[c] is None else str(row[c]) for c in XLSX_PDF_COLUMNS]
+def _row_values(row, columns=None):
+    cols = list(columns) if columns else XLSX_PDF_COLUMNS
+    return ["" if row[c] is None else str(row[c]) for c in cols]
 
 
 def export_students_xlsx(path: str, rows) -> int:

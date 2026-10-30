@@ -344,6 +344,9 @@ class StudentsListPage(BasePage):
         self.page_index = 0
         self.sort_by: str | None = None   # None — порядок по умолчанию (ФИО)
         self.sort_desc = False
+        # Набор/порядок подписей столбцов из сохранённого представления
+        # (None — стандартный _COLUMN_KEYS). Задаётся применением view.
+        self.view_columns: list[str] | None = None
         self.search_field = ft.TextField(
             label="Поиск по фамилии / имени / группе", width=340,
             on_submit=lambda e: self._search())
@@ -395,6 +398,8 @@ class StudentsListPage(BasePage):
                                       on_click=lambda e: self._save_current_view()),
                     ft.OutlinedButton("Удалить представление",
                                       on_click=lambda e: self._delete_view()),
+                    ft.OutlinedButton("Столбцы…", icon=ft.Icons.VIEW_COLUMN,
+                                      on_click=lambda e: self._choose_columns()),
                 ],
                 alignment=ft.MainAxisAlignment.CENTER,
             ),
@@ -436,6 +441,10 @@ class StudentsListPage(BasePage):
                                  icon=ft.Icons.SAVE_ALT, width=170),
                     _menu_button("Экспорт PDF", lambda e: self._export("pdf"),
                                  icon=ft.Icons.PICTURE_AS_PDF, width=170),
+                    _menu_button("Печать отчёта", self._print_report,
+                                 icon=ft.Icons.PRINT, width=170),
+                    _menu_button("Импорт…", self._import_data,
+                                 icon=ft.Icons.UPLOAD, width=170),
                     _menu_button("Резервная копия", self._backup_db,
                                  icon=ft.Icons.SAVE, width=170),
                     _menu_button("Восстановить из копии", self._restore_db,
@@ -509,8 +518,50 @@ class StudentsListPage(BasePage):
         self._reload()
 
     # Сохранённые представления ------------------------------------------------
+    def _columns_dialog(self, on_confirm):
+        """Многоколоночный выбор столбцов списка (подписи из _COLUMN_KEYS)."""
+        checkboxes = [ft.Checkbox(label=title, value=True)
+                      for title in self._COLUMN_KEYS]
+
+        def do_ok(ev=None):
+            chosen = [cb.label for cb in checkboxes if cb.value]
+            self.flet_page.close(dialog)
+            on_confirm(chosen)
+
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Столбцы таблицы"),
+            content=ft.Column(checkboxes, tight=True, spacing=4),
+            actions=[
+                ft.TextButton("Отмена",
+                              on_click=lambda ev: self.flet_page.close(dialog)),
+                ft.FilledButton("ОК", on_click=do_ok),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        self.flet_page.show_dialog(dialog)
+
+    def _choose_columns(self, e=None):
+        """Задаёт набор/порядок столбцов и сохраняет их в текущем представлении."""
+        def apply_cols(chosen):
+            if not chosen:
+                self.notify("Нужен хотя бы один столбец.", error=True)
+                return
+            self.view_columns = chosen
+            name = (self.view_select.value or "").strip()
+            if name:      # обновляем существующее представление вместе со столбцами
+                try:
+                    db.save_view(name, search=self.search_field.value or "",
+                                 filters=self._current_filters(),
+                                 sort_by=self.sort_by, sort_desc=self.sort_desc,
+                                 columns=chosen)
+                except Exception as ex:
+                    self.notify(f"Ошибка сохранения: {ex}", error=True)
+            self._reload()
+        self._columns_dialog(apply_cols)
+
     def _save_current_view(self, e=None):
-        """Сохраняет текущие поиск/фильтры/сортировку под именем."""
+        """Сохраняет текущие поиск/фильтры/сортировку/столбцы под именем."""
         name_field = ft.TextField(label="Название представления", width=280)
 
         def do_save(ev=None):
@@ -521,7 +572,8 @@ class StudentsListPage(BasePage):
             try:
                 db.save_view(name, search=self.search_field.value or "",
                              filters=self._current_filters(),
-                             sort_by=self.sort_by, sort_desc=self.sort_desc)
+                             sort_by=self.sort_by, sort_desc=self.sort_desc,
+                             columns=self.view_columns)
             except Exception as ex:
                 self.notify(f"Ошибка сохранения: {ex}", error=True)
                 return
@@ -566,6 +618,11 @@ class StudentsListPage(BasePage):
         self.sort_by = view.get("sort_by")
         self.sort_desc = bool(view.get("sort_desc"))
         self.table.sort_ascending = not self.sort_desc
+        # столбцы: из представления, либо стандартный набор
+        cols = view.get("columns")
+        known_titles = set(self._COLUMN_KEYS)
+        self.view_columns = ([c for c in cols if c in known_titles]
+                             if cols else None)
         self.page_index = 0
         self._reload()
         self.notify(f"Применено представление «{name}».")
@@ -591,24 +648,123 @@ class StudentsListPage(BasePage):
 
         В фильтрах сохраняется порядок ключей — так представление «из
         сохранённого» восстанавливается без перестановки полей.
+        PDF-экспорт использует текущий набор столбцов страницы (включая
+        выбор из сохранённого представления).
         """
         import datetime
         import os
 
         filename = f"students_{datetime.date.today():%Y%m%d_%H%M%S}.{fmt}"
         path = os.path.join(os.path.expanduser("~"), filename)
-        exporters = {
-            "csv": db.export_students_csv,
-            "xlsx": db.export_students_xlsx,
-            "pdf": db.export_students_pdf,
-        }
         try:
-            n = exporters[fmt](path, self.search_field.value or "",
-                               filters=self._current_filters())
+            if fmt == "pdf":
+                columns = self._current_export_columns()
+                n = db.export_students_pdf(
+                    path, self.search_field.value or "",
+                    filters=self._current_filters(), columns=columns)
+            else:
+                exporters = {"csv": db.export_students_csv,
+                             "xlsx": db.export_students_xlsx}
+                n = exporters[fmt](path, self.search_field.value or "",
+                                   filters=self._current_filters())
             self.notify(f"Экспортировано {n} записей в {path}")
         except Exception as ex:
             self.status_text.value = f"Ошибка экспорта: {ex}"
             self.flet_page.update()
+
+    def _print_report(self, e=None):
+        """Отчёт по списку: PDF с применёнными фильтрами и текущими столбцами."""
+        import datetime
+        import os
+
+        title = "Список студентов"
+        active = self._current_filters()
+        if active:
+            title += " (" + ", ".join(
+                f"{db.FIELD_LABELS.get(k, k)}={v}" for k, v in active.items()) + ")"
+        filename = f"report_{datetime.date.today():%Y%m%d_%H%M%S}.pdf"
+        path = os.path.join(os.path.expanduser("~"), filename)
+        try:
+            n = db.export_students_pdf(
+                path, self.search_field.value or "",
+                filters=active, title=title,
+                columns=self._current_export_columns())
+            self.notify(f"Отчёт сформирован: {path} ({n} записей)")
+        except Exception as ex:
+            self.notify(f"Ошибка формирования отчёта: {ex}", error=True)
+
+    def _current_export_columns(self) -> list[str]:
+        """Колонки БД для печатного отчёта — по текущему набору столбцов UI."""
+        titles = self.view_columns or list(self._COLUMN_KEYS)
+        return [self._COLUMN_KEYS[t] for t in titles if t in self._COLUMN_KEYS]
+
+    # Импорт из CSV/XLSX -------------------------------------------------------
+    def _import_data(self, e=None):
+        """Диалог импорта: путь файла -> предпросмотр (dry-run) -> подтверждение."""
+        import os
+
+        path_field = ft.TextField(label="Путь к файлу CSV/XLSX", width=380,
+                                  hint_text=os.path.join("~", "students.csv"))
+        preview = ft.Text("", size=12, color="grey")
+
+        def analyze(ev=None):
+            preview.value = ""
+            try:
+                import import_data
+                records, errors = import_data.parse_students(
+                    os.path.expanduser((path_field.value or "").strip()))
+            except Exception as ex:
+                preview.value = f"Ошибка разбора: {ex}"
+                self.flet_page.update()
+                return False
+            preview.value = (f"Готово к импорту: {len(records)} записей; "
+                             f"ошибок: {len(errors)}."
+                             + (" Пример: " + errors[0] if errors else ""))
+            self.flet_page.update()
+            return bool(records)
+
+        ok_state = {"can": False}
+
+        def do_check(ev=None):
+            ok_state["can"] = analyze(ev)
+
+        def do_import(ev=None):
+            try:
+                import import_data
+                result = import_data.import_file(
+                    os.path.expanduser((path_field.value or "").strip()),
+                    dry_run=False)
+            except Exception as ex:
+                self.notify(f"Ошибка импорта: {ex}", error=True)
+                self.flet_page.close(dialog)
+                return
+            self.flet_page.close(dialog)
+            msg = f"Импортировано записей: {result['added']}."
+            if result["errors"]:
+                msg += f" Пропущено с ошибками: {len(result['errors'])}."
+            self.notify(msg)
+            self.page_index = 0
+            self._reload()
+
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Импорт студентов"),
+            content=ft.Column([
+                ft.Text("Столбцы файла сопоставляются с полями по именам "
+                        "(o_surname…) или подписям (Фамилия, Имя, Курс…). "
+                        "Невалидные строки не импортируются."),
+                path_field,
+                ft.Row([ft.TextButton("Проверить", on_click=do_check)]),
+                preview,
+            ], tight=True, spacing=10, width=420),
+            actions=[
+                ft.TextButton("Отмена",
+                              on_click=lambda ev: self.flet_page.close(dialog)),
+                ft.FilledButton("Импортировать", on_click=do_import),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        self.flet_page.show_dialog(dialog)
 
     # Сортировка ---------------------------------------------------------------
     def _make_sorter(self, column_key: str):
@@ -772,6 +928,15 @@ class StudentsListPage(BasePage):
             self.status_text.value = f"Ошибка загрузки: {ex}"
             students, total, pages = [], 0, 1
 
+        # подписи столбцов из сохранённого представления (если включены)
+        columns = list(self._COLUMN_KEYS)
+        if self.view_columns is not None:
+            known = {t: k for t, k in self._COLUMN_KEYS.items()}
+            ordered = [t for t in self.view_columns if t in known]
+            ordered += [t for t in known if t not in ordered]   # новые колонки
+            columns = ordered
+        keys = [self._COLUMN_KEYS[t] for t in columns]
+
         rows = []
         for s in students:
             full_name = " ".join(x for x in
@@ -781,17 +946,8 @@ class StudentsListPage(BasePage):
                 return ft.DataCell(ft.Text("" if value is None else str(value)))
 
             rows.append(ft.DataRow(cells=[
-                _cell(s["id"]),
-                _cell(s["o_surname"]),
-                _cell(s["o_name"]),
-                _cell(s["o_lastname"]),
-                _cell(s["o_course"]),
-                _cell(s["o_group_name"]),
-                _cell(s["o_date_of_birth"]),
-                _cell(s["o_citizenship"]),
-                _cell(s["kontact_number"]),
-                _cell(s["kontact_email"]),
-                _cell(s["da_summary_score"]),
+                _cell(s[k]) for k in keys
+            ] + [
                 ft.DataCell(ft.Row([
                     ft.IconButton(icon=ft.Icons.EDIT, tooltip="Редактировать",
                                   on_click=self._edit(s["id"])),
@@ -799,6 +955,12 @@ class StudentsListPage(BasePage):
                                   on_click=self._confirm_delete(s["id"], full_name)),
                 ])),
             ]))
+        self.table.columns = [
+            ft.DataColumn(ft.Text(title),
+                          on_sort=(self._make_sorter(self._COLUMN_KEYS[title])
+                                   if title in self._COLUMN_KEYS else None))
+            for title in columns
+        ] + [ft.DataColumn(ft.Text("Действия"))]
         self.table.rows = rows
         first = self.page_index * self.PAGE_SIZE + 1 if total else 0
         last = min(total, (self.page_index + 1) * self.PAGE_SIZE)
@@ -863,6 +1025,14 @@ class App:
         actions = db.init_db()
         if actions:
             print("Миграция БД:", "; ".join(actions))
+        # Автоматическая резервная копия при запуске (не чаще раза в сутки,
+        # хранится 10 последних копий). Ошибки не должны блокировать вход.
+        try:
+            path = db.auto_backup()
+            if path:
+                print("Автобэкап:", path)
+        except Exception as ex:
+            print("Автобэкап не выполнен:", ex)
         self.show(LoginPage(self))
 
 

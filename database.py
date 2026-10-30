@@ -647,6 +647,54 @@ def backup_db(dest_dir: str | None = None) -> str:
     return dest_path
 
 
+AUTO_BACKUP_SUBDIR = os.path.join("backups", "auto")
+AUTO_BACKUP_KEEP = 10   # сколько последних автокопий храним (ротация)
+
+
+def auto_backup(keep: int = AUTO_BACKUP_KEEP,
+                max_age_hours: float = 24.0,
+                dest_dir: str | None = None) -> str | None:
+    """Автоматическая резервная копия с ротацией (вызывается при старте).
+
+    Копия создаётся не чаще одного раза в max_age_hours (сравнивается mtime
+    самой свежей автокопии); всего хранится не более keep копий — старые
+    удаляются. Возвращает путь к новой копии или None, если копия уже
+    свежая (создавать нечего).
+    """
+    from datetime import datetime
+
+    dest_dir = dest_dir or os.path.join(BASE_DIR, AUTO_BACKUP_SUBDIR)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    existing = [f for f in sorted(os.listdir(dest_dir))
+                if f.startswith("auto_") and f.endswith(".db")] \
+        if os.path.isdir(dest_dir) else []
+    if existing:
+        newest = os.path.getmtime(os.path.join(dest_dir, existing[-1]))
+        age_hours = (datetime.now().timestamp() - newest) / 3600.0
+        if age_hours < max_age_hours:
+            return None                       # копия сегодня уже делалась
+
+    path = backup_db(dest_dir)
+    # переименовываем kanzler_<UTC>.db -> auto_<местное время>_<UTC>.db,
+    # чтобы автокопии отличались от ручных и сортировались по имени
+    base = os.path.basename(path)
+    new_name = f"auto_{stamp}_{base[len('kanzler_'):]}"
+    new_path = os.path.join(dest_dir, new_name)
+    try:
+        os.replace(path, new_path)
+    except OSError:                           # pragma: no cover
+        return path
+    # ротация: оставляем только keep самых свежих
+    items = sorted(f for f in os.listdir(dest_dir)
+                   if f.startswith("auto_") and f.endswith(".db"))
+    for old in items[:-keep] if keep > 0 else []:
+        try:
+            os.remove(os.path.join(dest_dir, old))
+        except OSError:                       # pragma: no cover
+            pass
+    return new_path
+
+
 def list_backups(dest_dir: str | None = None) -> list[dict]:
     """Информация о существующих резервных копиях (по убыванию времени)."""
     dest_dir = dest_dir or os.path.join(BASE_DIR, BACKUP_SUBDIR)
@@ -725,17 +773,30 @@ CREATE TABLE IF NOT EXISTS saved_views (
     filters TEXT NOT NULL DEFAULT '{}',
     sort_by TEXT,
     sort_desc INTEGER NOT NULL DEFAULT 0,
+    columns TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 """
 
 
+def _ensure_views_columns(conn):
+    """Мягкая миграция: добавляет колонку columns к ранней схеме saved_views."""
+    existing = {r["name"] for r in
+                conn.execute("PRAGMA table_info(saved_views)").fetchall()}
+    if "columns" not in existing:
+        conn.execute("ALTER TABLE saved_views"
+                     " ADD COLUMN columns TEXT NOT NULL DEFAULT '[]'")
+
+
 def save_view(name: str, search: str = "", filters: dict | None = None,
-              sort_by: str | None = None, sort_desc: bool = False) -> int:
+              sort_by: str | None = None, sort_desc: bool = False,
+              columns: list[str] | None = None) -> int:
     """Сохраняет текущие параметры списка под именем (перезаписывает старое).
 
     Значения фильтров нормализуются строками; неизвестные колонки и пустые
     значения отбрасываются (в представлении хранится только валидное).
+    columns — список ПОДПИСЕЙ столбцов UI (например ["Фамилия", "Курс"]);
+    пустой/None означает «стандартный набор».
     """
     from json import dumps
 
@@ -749,18 +810,23 @@ def save_view(name: str, search: str = "", filters: dict | None = None,
             clean_filters[key] = str(value).strip()
     if sort_by is not None and sort_by not in SORTABLE_COLUMNS:
         sort_by = None
+    clean_columns = [str(c).strip() for c in (columns or [])
+                     if str(c).strip()]
     with connect_to_db() as conn:
         conn.execute(SCHEMA_VIEWS)
+        _ensure_views_columns(conn)
         cur = conn.execute(
-            "INSERT INTO saved_views (name, search, filters, sort_by, sort_desc)"
-            " VALUES (?, ?, ?, ?, ?)"
+            "INSERT INTO saved_views (name, search, filters, sort_by, sort_desc,"
+            " columns)"
+            " VALUES (?, ?, ?, ?, ?, ?)"
             " ON CONFLICT(name) DO UPDATE SET"
             "  search = excluded.search,"
             "  filters = excluded.filters,"
             "  sort_by = excluded.sort_by,"
-            "  sort_desc = excluded.sort_desc",
+            "  sort_desc = excluded.sort_desc,"
+            "  columns = excluded.columns",
             (name, (search or "").strip(), dumps(clean_filters),
-             sort_by, 1 if sort_desc else 0))
+             sort_by, 1 if sort_desc else 0, dumps(clean_columns)))
         conn.commit()
         return cur.lastrowid
 
@@ -771,6 +837,7 @@ def list_views() -> list[dict]:
 
     with connect_to_db() as conn:
         conn.execute(SCHEMA_VIEWS)
+        _ensure_views_columns(conn)
         rows = conn.execute(
             "SELECT * FROM saved_views ORDER BY name COLLATE NOCASE").fetchall()
     out = []
@@ -780,6 +847,11 @@ def list_views() -> list[dict]:
             d["filters"] = loads(d.get("filters") or "{}")
         except ValueError:
             d["filters"] = {}
+        try:
+            cols = loads(d.get("columns") or "[]")
+            d["columns"] = cols if isinstance(cols, list) else []
+        except ValueError:
+            d["columns"] = []
         d["sort_desc"] = bool(d.get("sort_desc"))
         out.append(d)
     return out
@@ -788,6 +860,7 @@ def list_views() -> list[dict]:
 def delete_view(name: str) -> int:
     with connect_to_db() as conn:
         conn.execute(SCHEMA_VIEWS)
+        _ensure_views_columns(conn)
         cur = conn.execute("DELETE FROM saved_views WHERE name = ?",
                            ((name or "").strip(),))
         conn.commit()
