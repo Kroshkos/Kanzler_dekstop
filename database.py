@@ -218,6 +218,11 @@ def validate_student_data(data: dict) -> list[str]:
     email = data.get("kontact_email")
     if email and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
         errors.append("Некорректный адрес электронной почты.")
+    phone = data.get("kontact_number")
+    if phone and not re.match(r"^\+?[\d\s()\-]{5,20}$", str(phone)):
+        errors.append(
+            "Номер телефона может содержать только цифры, пробелы, "
+            "скобки, дефис и «+» (не более 20 символов).")
     return errors
 
 
@@ -242,10 +247,47 @@ def add_student(data: dict) -> int:
 
 
 def update_student(student_id: int, data: dict) -> int:
-    """Обновляет поля студента по id. Возвращает число изменённых строк."""
+    """Обновляет поля студента по id. Возвращает число изменённых строк.
+
+    ValueError — если после применения обновлений обязательное поле оказалось
+    пустым (иначе SQLite бросил бы IntegrityError прямо из UI).
+    """
     cleaned = _clean_student_data(data)
     if not cleaned:
         return 0
+    current = get_student(student_id)
+    current_data = dict(current) if current is not None else {}
+    merged = dict(current_data)
+    merged.update(cleaned)
+
+    # 1) обязательные поля: после применения обновления они не должны стать пустыми
+    missing_required = [f for f in _NOT_NULL_FIELDS if not merged.get(f)]
+    errors = [f"Поле «{FIELD_LABELS.get(f, f)}» обязательно для заполнения."
+              for f in missing_required]
+
+    # 2) прочие правила (телефон, почта, диапазоны) — только по полям, которые
+    #    реально меняются в этом обновлении; старые невалидные данные в других
+    #    колонках не должны блокировать редактирование.
+    _ERROR_FIELD_PREFIXES = {
+        "Некорректный адрес": "kontact_email",
+        "Номер телефона": "kontact_number",
+        "Возраст": "o_age",
+        "Курс": "o_course",
+    }
+    for error in validate_student_data(merged):
+        if error.endswith("обязательно для заполнения."):
+            continue  # уже учтено выше
+        field = next((f for p, f in _ERROR_FIELD_PREFIXES.items()
+                      if error.startswith(p)), None)
+        # блокируем только если поле реально ИЗМЕНИЛОСЬ в этом обновлении:
+        # старое невалидное значение, переданное формой без правки, не должно
+        # мешать сохранению других полей (оно и так лежит в БД).
+        if (field is not None and cleaned.get(field) is not None
+                and current is not None
+                and str(current_data.get(field)) != str(cleaned[field])):
+            errors.append(error)
+    if errors:
+        raise ValueError("; ".join(dict.fromkeys(errors)))
     assignments = ", ".join(f"{c} = ?" for c in cleaned)
     with connect_to_db() as conn:
         cur = conn.execute(

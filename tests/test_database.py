@@ -51,6 +51,22 @@ class TestStudents(DbTestCase):
         self.assertEqual(db.delete_student(sid), 1)
         self.assertIsNone(db.get_student(sid))
 
+    def test_update_cannot_clear_required_field(self):
+        """Очистка обязательного поля при редактировании — ValueError,
+        а не сырой sqlite3.IntegrityError."""
+        sid = db.add_student(dict(self.BASE))
+        with self.assertRaises(ValueError):
+            db.update_student(sid, {"o_surname": ""})
+        # данные не изменились
+        self.assertEqual(db.get_student(sid)["o_surname"], "Иванов")
+        db.delete_student(sid)
+
+    def test_validation_phone_format(self):
+        ok = db.validate_student_data(dict(self.BASE, kontact_number="+7 (999) 123-45-67"))
+        self.assertEqual(ok, [])
+        bad = db.validate_student_data(dict(self.BASE, kontact_number="abc+7(999) junk"))
+        self.assertTrue(any("телефон" in e.lower() for e in bad))
+
     def test_search_case_insensitive_cyrillic_and_latin(self):
         db.add_student(dict(self.BASE))
         db.add_student(dict(self.BASE, o_surname="Petrov", o_name="Petr",

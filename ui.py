@@ -398,8 +398,11 @@ class StudentsListPage(BasePage):
             self._reload()
 
     def _next_page(self, e=None):
-        self.page_index += 1
-        self._reload()
+        # защита от ухода за последнюю страницу при гонке/изменении данных
+        total = db.count_students(self.search_field.value or "")
+        if self.page_index < self._total_pages(total) - 1:
+            self.page_index += 1
+            self._reload()
 
     def _search(self):
         self.page_index = 0
