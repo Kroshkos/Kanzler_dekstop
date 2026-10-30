@@ -33,7 +33,12 @@ def _row_values(row, columns=None):
     return ["" if row[c] is None else str(row[c]) for c in cols]
 
 
-def export_students_xlsx(path: str, rows) -> int:
+def _resolve_columns(columns):
+    """Пользовательский набор колонок или стандартный XLSX_PDF_COLUMNS."""
+    return list(columns) if columns else list(XLSX_PDF_COLUMNS)
+
+
+def export_students_xlsx(path: str, rows, columns=None) -> int:
     """Выгружает переданные строки (sqlite3.Row) в .xlsx. Возвращает число строк."""
     try:
         from openpyxl import Workbook
@@ -47,23 +52,24 @@ def export_students_xlsx(path: str, rows) -> int:
     wb = Workbook()
     ws = wb.active
     ws.title = "Студенты"
+    cols = _resolve_columns(columns)
 
     header_font = Font(bold=True, color="FFFFFF")
     header_fill = PatternFill("solid", fgColor="1F4E79")
     center = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
-    for col_idx, title in enumerate(_headers(), start=1):
+    for col_idx, title in enumerate(_headers(cols), start=1):
         cell = ws.cell(row=1, column=col_idx, value=title)
         cell.font = header_font
         cell.fill = header_fill
         cell.alignment = center
 
     for r_idx, row in enumerate(rows, start=2):
-        for c_idx, value in enumerate(_row_values(row), start=1):
+        for c_idx, value in enumerate(_row_values(row, cols), start=1):
             ws.cell(row=r_idx, column=c_idx, value=value)
 
     # автоширина (ограниченная), чтобы таблица читалась
-    for c_idx in range(1, len(XLSX_PDF_COLUMNS) + 1):
+    for c_idx in range(1, len(cols) + 1):
         letter = get_column_letter(c_idx)
         longest = max(
             [len(str(ws.cell(row=r, column=c_idx).value or ""))
@@ -95,7 +101,8 @@ def _get_dejavu_path(style: str = ""):
     return None
 
 
-def export_students_pdf(path: str, rows, title: str = "Список студентов") -> int:
+def export_students_pdf(path: str, rows, title: str = "Список студентов",
+                       columns=None) -> int:
     """Выгружает строки в альбомный (landscape) PDF. Возвращает число строк."""
     try:
         from fpdf import FPDF
@@ -104,6 +111,8 @@ def export_students_pdf(path: str, rows, title: str = "Список студен
         raise RuntimeError(
             "Для экспорта в PDF установите fpdf2: pip install fpdf2"
         ) from ex
+
+    cols = _resolve_columns(columns)
 
     pdf = FPDF(orientation="L", unit="mm", format="A4")
     pdf.set_auto_page_break(auto=True, margin=15)
@@ -130,7 +139,7 @@ def export_students_pdf(path: str, rows, title: str = "Список студен
     pdf.set_text_color(0, 0, 0)
     pdf.ln(2)
 
-    headers = _headers()
+    headers = _headers(cols)
     ncols = len(headers)
     usable = pdf.w - pdf.l_margin - pdf.r_margin
     col_w = usable / ncols
@@ -149,7 +158,7 @@ def export_students_pdf(path: str, rows, title: str = "Список студен
     for i, row in enumerate(rows):
         if i and i % 40 == 0:      # повторяем шапку на каждой «странице»
             header_row()
-        for value in _row_values(row):
+        for value in _row_values(row, cols):
             text = str(value)
             if len(text) > 24:
                 text = text[:23] + "…"

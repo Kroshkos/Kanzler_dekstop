@@ -577,36 +577,54 @@ CSV_EXPORT_COLUMNS = [
 ]
 
 
+def _export_columns(columns):
+    """Whitelist пользовательского набора колонок экспорта (безопасный порядок)."""
+    if not columns:
+        return None
+    allowed = set(STUDENT_COLUMNS)
+    seen, out = set(), []
+    for c in columns:
+        if c in allowed and c != "id" and c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out or None
+
+
 def export_students_csv(path: str, search: str = "",
-                        filters: dict | None = None) -> int:
+                        filters: dict | None = None,
+                        columns=None) -> int:
     """Выгружает студентов (с учётом поиска/фильтров) в CSV; возвращает число строк."""
     import csv
 
     rows = get_students(search, filters=filters)
+    cols = _export_columns(columns) or list(CSV_EXPORT_COLUMNS)
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f, delimiter=";")
         # FIELD_LABELS определён ниже в этом модуле — обращение во время вызова
-        writer.writerow([FIELD_LABELS.get(c, c.upper()) for c in CSV_EXPORT_COLUMNS])
+        writer.writerow([FIELD_LABELS.get(c, c.upper()) for c in cols])
         for row in rows:
             writer.writerow(["" if row[c] is None else row[c]
-                             for c in CSV_EXPORT_COLUMNS])
+                             for c in cols])
     return len(rows)
 
 
 def export_students_xlsx(path: str, search: str = "",
-                         filters: dict | None = None) -> int:
+                         filters: dict | None = None,
+                         columns=None) -> int:
     """Выгружает студентов (с учётом поиска/фильтров) в XLSX; возвращает число строк."""
     import export
-    return export.export_students_xlsx(path, get_students(search, filters=filters))
+    return export.export_students_xlsx(
+        path, get_students(search, filters=filters), columns=columns)
 
 
 def export_students_pdf(path: str, search: str = "",
                         title: str = "Список студентов",
-                        filters: dict | None = None) -> int:
+                        filters: dict | None = None,
+                        columns=None) -> int:
     """Выгружает студентов (с учётом поиска/фильтров) в PDF; возвращает число строк."""
     import export
     return export.export_students_pdf(
-        path, get_students(search, filters=filters), title)
+        path, get_students(search, filters=filters), title, columns=columns)
 
 
 # ---------------------------------------------------------------------------
@@ -676,17 +694,24 @@ def auto_backup(keep: int = AUTO_BACKUP_KEEP,
 
     path = backup_db(dest_dir)
     # переименовываем kanzler_<UTC>.db -> auto_<местное время>_<UTC>.db,
-    # чтобы автокопии отличались от ручных и сортировались по имени
+    # чтобы автокопии отличались от ручных и сортировались по имени;
+    # если файл с таким именем уже есть (несколько копий за одну секунду) —
+    # оставляем kanzler_-имя: ротация учитывает оба префикса
     base = os.path.basename(path)
     new_name = f"auto_{stamp}_{base[len('kanzler_'):]}"
     new_path = os.path.join(dest_dir, new_name)
     try:
-        os.replace(path, new_path)
+        if not os.path.exists(new_path):
+            os.replace(path, new_path)
+        else:
+            new_path = path
     except OSError:                           # pragma: no cover
         return path
-    # ротация: оставляем только keep самых свежих
+    # ротация: оставляем только keep самых свежих (включая копии, не
+    # переименованные из-за коллизии имён в пределах одной секунды)
     items = sorted(f for f in os.listdir(dest_dir)
-                   if f.startswith("auto_") and f.endswith(".db"))
+                   if (f.startswith("auto_") or f.startswith("kanzler_"))
+                   and f.endswith(".db"))
     for old in items[:-keep] if keep > 0 else []:
         try:
             os.remove(os.path.join(dest_dir, old))

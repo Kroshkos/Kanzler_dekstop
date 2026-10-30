@@ -456,5 +456,193 @@ class TestExportFiles(DbTestCase):
             os.unlink(path)
 
 
+
+class TestAutoBackup(DbTestCase):
+    """Автоматическое резервное копирование при запуске + ротация."""
+
+    def setUp(self):
+        super().setUp()
+        self._orig_base_dir = db.BASE_DIR
+        db.BASE_DIR = tempfile.mkdtemp()
+        self.addCleanup(setattr, db, "BASE_DIR", self._orig_base_dir)
+
+    def _auto_dir(self):
+        return os.path.join(db.BASE_DIR, db.AUTO_BACKUP_SUBDIR)
+
+    def test_first_run_creates_copy(self):
+        path = db.auto_backup()
+        self.assertIsNotNone(path)
+        self.assertTrue(os.path.exists(path))
+        self.assertIn("auto_", os.path.basename(path))
+        # копия читается и содержит students
+        self.assertTrue(db._is_backup_db(path))
+
+    def test_second_run_within_day_skips(self):
+        first = db.auto_backup()
+        self.assertIsNotNone(first)
+        second = db.auto_backup()          # не чаще раза в сутки
+        self.assertIsNone(second)
+        self.assertEqual(len(os.listdir(self._auto_dir())), 1)
+
+    def test_max_age_hours_override_creates_new(self):
+        db.auto_backup()
+        again = db.auto_backup(max_age_hours=0.0)   # «копия устарела» -> новая
+        self.assertIsNotNone(again)
+        self.assertNotEqual(again, db.auto_backup.__defaults__ and None)
+
+    def test_rotation_keeps_only_n(self):
+        # имена автокопий содержат метку времени до секунд — при быстром
+        # цикле несколько копий получают одно имя; фиксируем разные mtime
+        auto_dir = self._auto_dir()
+        names = []
+        for i in range(5):
+            path = db.auto_backup(keep=3, max_age_hours=0.0)
+            if path:
+                names.append(path)
+                os.utime(path, (1_700_000_000 + i * 3600,) * 2)
+        files = sorted(f for f in os.listdir(auto_dir) if f.endswith(".db"))
+        self.assertEqual(len(files), 3)
+        # удалены именно самые старые (по mtime)
+        remaining_mtimes = sorted(os.path.getmtime(os.path.join(auto_dir, f))
+                                  for f in files)
+        self.assertEqual(remaining_mtimes[-1], 1_700_000_000 + 4 * 3600)
+
+
+class TestImportData(DbTestCase):
+    """Импорт студентов из CSV/XLSX (dry-run, валидация, фактическая запись)."""
+
+    def setUp(self):
+        super().setUp()
+        import import_data
+        self.import_data = import_data
+
+    def _write_csv(self, text, encoding="utf-8"):
+        fd, path = tempfile.mkstemp(suffix=".csv")
+        with os.fdopen(fd, "wb") as f:
+            f.write(text.encode(encoding))
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        return path
+
+    def test_import_csv_by_labels_dry_run_then_commit(self):
+        path = self._write_csv(
+            "Фамилия;Имя;Отчество;Курс;Группа\n"
+            "Петров;Пётр;Петрович;3;Б-202\n"
+            "Сидоров;Сидор;Сидорович;1;В-303\n")
+        res = self.import_data.import_file(path, dry_run=True)
+        self.assertEqual(res["total"], 2)
+        self.assertEqual(res["errors"], [])
+        self.assertNotIn("added", res)                 # dry-run ничего не пишет
+        self.assertEqual(db.count_students(), 0)
+        res = self.import_data.import_file(path, dry_run=False)
+        self.assertEqual(res["added"], 2)
+        self.assertEqual(db.count_students(), 2)
+        rows = db.get_students("Петров")
+        self.assertEqual(rows[0]["o_group_name"], "Б-202")
+
+    def test_cp1251_encoding_and_comma_delimiter(self):
+        path = self._write_csv(
+            "o_surname,o_name,o_lastname,o_course,o_group_name\n"
+            "Смирнов,Иван,Иванович,2,Г-404\n", encoding="cp1251")
+        res = self.import_data.import_file(path, dry_run=False)
+        self.assertEqual(res["added"], 1)
+
+    def test_invalid_rows_reported_not_written(self):
+        path = self._write_csv(
+            "Фамилия;Имя;Отчество;Курс;Группа;Возраст\n"
+            "OK;Иван;Иванович;2;А-1;20\n"
+            "Bad;Иван;Иванович;2;А-1;abc!\n")
+        res = self.import_data.import_file(path, dry_run=False)
+        self.assertEqual(res["added"], 1)
+        self.assertEqual(len(res["errors"]), 1)
+        self.assertIn("строка 3", res["errors"][0])
+
+    def test_missing_required_column_rejected(self):
+        path = self._write_csv("Фамилия;Заметки\nИкс;--\n")
+        with self.assertRaises(ValueError) as ctx:
+            self.import_data.parse_students(path)
+        self.assertIn("обязательные столбцы", str(ctx.exception))
+
+    def test_unsupported_format(self):
+        with self.assertRaises(ValueError):
+            self.import_data.read_file("file.txt")
+
+    def test_xlsx_roundtrip_import(self):
+        try:
+            from openpyxl import Workbook
+        except ImportError:
+            self.skipTest("openpyxl не установлен")
+        fd, path = tempfile.mkstemp(suffix=".xlsx")
+        os.close(fd)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        wb = Workbook(); ws = wb.active
+        ws.append(["Фамилия", "Имя", "Отчество", "Курс", "Группа"])
+        ws.append(["Кузнецов", "Артём", "Сергеевич", 2, "Д-500"])
+        wb.save(path)
+        res = self.import_data.import_file(path, dry_run=False)
+        self.assertEqual(res["added"], 1)
+        row = db.get_students("Кузнецов")[0]
+        self.assertEqual(row["o_course"], 2)           # float 2.0 -> int 2
+
+
+class TestExportColumnsAndFilters(DbTestCase):
+    """Экспорт с пользовательским набором колонок и фильтрами (в т.ч. диапазоны)."""
+
+    BASE = {"o_surname": "Иванов", "o_name": "Иван",
+            "o_lastname": "Иванович", "o_course": "2", "o_group_name": "А-101"}
+
+    def test_columns_whitelist_sanitizes(self):
+        self.assertIsNone(db._export_columns(None))
+        self.assertIsNone(db._export_columns(["evil", "id"]))
+        got = db._export_columns(["o_name", "o_surname", "o_name", "evil", "id"])
+        self.assertEqual(got, ["o_name", "o_surname"])   # порядок, без дублей/id
+
+    def test_csv_custom_columns(self):
+        db.add_student(dict(self.BASE, o_date_of_birth="2001-01-01"))
+        fd, path = tempfile.mkstemp(suffix=".csv"); os.close(fd)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        n = db.export_students_csv(path, "", columns=["o_surname",
+                                                      "o_date_of_birth"])
+        self.assertEqual(n, 1)
+        lines = open(path, encoding="utf-8-sig").read().strip().splitlines()
+        self.assertEqual(lines[0], "Фамилия;Дата рождения")
+        self.assertEqual(lines[1], "Иванов;2001-01-01")
+
+    def test_pdf_custom_columns_and_title(self):
+        db.add_student(dict(self.BASE))
+        fd, path = tempfile.mkstemp(suffix=".pdf"); os.close(fd)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        n = db.export_students_pdf(path, "", title="Отчёт по курсу 2",
+                                   filters={"o_course": "2"},
+                                   columns=["o_surname", "o_course"])
+        self.assertEqual(n, 1)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(5), b"%PDF-")
+
+    def test_xlsx_custom_columns(self):
+        try:
+            from openpyxl import load_workbook
+        except ImportError:
+            self.skipTest("openpyxl не установлен")
+        db.add_student(dict(self.BASE))
+        fd, path = tempfile.mkstemp(suffix=".xlsx"); os.close(fd)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        db.export_students_xlsx(path, "", columns=["o_surname", "o_group_name"])
+        wb = load_workbook(path)
+        headers = [c.value for c in wb.active[1]]
+        self.assertEqual(headers, ["Фамилия", "Группа"])
+
+    def test_export_respects_range_filters(self):
+        db.add_student(dict(self.BASE, o_date_of_birth="2000-05-05"))
+        db.add_student(dict(self.BASE, o_surname="Ранний",
+                            o_date_of_birth="1999-01-01"))
+        fd, path = tempfile.mkstemp(suffix=".csv"); os.close(fd)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        n = db.export_students_csv(
+            path, "", filters={"o_date_of_birth_from": "2000-01-01"})
+        self.assertEqual(n, 1)
+        body = open(path, encoding="utf-8-sig").read()
+        self.assertIn("Иванов", body)
+        self.assertNotIn("Ранний", body)
+
 if __name__ == "__main__":
     unittest.main()
