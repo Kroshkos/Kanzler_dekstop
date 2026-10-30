@@ -99,14 +99,17 @@ class TestSortingInDb(DbTestCase):
         db.add_student({"o_surname": "Б", "o_name": "Т", "o_lastname": "Т",
                         "o_course": "1", "o_group_name": "Г",
                         "o_date_of_birth": ""})   # будет NULL
+        db.add_student({"o_surname": "В", "o_name": "Т", "o_lastname": "Т",
+                        "o_course": "1", "o_group_name": "Д",
+                        "o_date_of_birth": "2001-05-04"})  # заполненная дата
         asc = [r["o_date_of_birth"] for r in
                db.get_students(sort_by="o_date_of_birth")]
         desc = [r["o_date_of_birth"] for r in
                 db.get_students(sort_by="o_date_of_birth", sort_desc=True)]
         self.assertIsNone(asc[-1])              # без флага IS NULL '' всплыл бы первым
-        self.assertIsNotNone(asc[0])
+        self.assertEqual(asc[0], "2001-05-04")
         self.assertIsNone(desc[-1])
-        self.assertIsNotNone(desc[0])
+        self.assertEqual(desc[0], "2001-05-04")
 
     def test_injection_via_sort_by_is_harmless(self):
         rows = db.get_students(sort_by="o_surname; DROP TABLE students")

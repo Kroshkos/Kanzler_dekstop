@@ -250,14 +250,12 @@ class TestStudentsListPage(UiTestCase):
         first = page_obj.table.rows[0].cells[6].content.value
         self.assertEqual(first, "2001-05-04")     # у остальных дата пуста
 
-        # повторный клик по ДРУГОЙ колонке — новый ключ (ASC);
-        # Flet шлёт sort_ascending=False, т.к. предыдущая сортировка была ASC
-        Ev.sort_ascending = False
+        # повторный клик по ДРУГОЙ колонке — новый ключ (ASC)
         page_obj._make_sorter("da_summary_score")(Ev())
         self.assertEqual(page_obj.sort_by, "da_summary_score")
         self.assertFalse(page_obj.sort_desc)      # первый клик — всегда ASC
         first = page_obj.table.rows[0].cells[10].content.value
-        self.assertEqual(first, "")               # пустые значения в конце при ASC
+        self.assertEqual(first, "250")            # заполненные в начале при ASC
         # второй клик по той же колонке — реверс (Flet шлёт sort_ascending=True,
         # т.к. перед кликом table.sort_ascending был False)
         Ev.sort_ascending = True
@@ -386,10 +384,18 @@ class TestStudentsListPage(UiTestCase):
             if old_home is not None:
                 os.environ["HOME"] = old_home
 
+    def test_no_dialog_shown_on_render(self):
+        """Диалог удаления показывается только по клику, не при отрисовке."""
+        page_obj = ui.StudentsListPage(self.app)
+        self.assertEqual(self.app.page.dialogs, [])
+
     def test_delete_requires_confirmation_then_removes(self):
         page_obj = ui.StudentsListPage(self.app)
         sid = db.get_students()[0]["id"]
-        page_obj._confirm_delete(sid, "Кто-то")
+        # _confirm_delete возвращает обработчик; диалог появляется только после клика
+        handler = page_obj._confirm_delete(sid, "Кто-то")
+        self.assertEqual(self.app.page.dialogs, [])   # пока не было клика
+        handler(None)
         dialog = self.app.page.dialogs[-1]
         self.assertIsInstance(dialog, ft.AlertDialog)
         self.assertIn("Подтверждение", dialog.title.value)
@@ -402,7 +408,8 @@ class TestStudentsListPage(UiTestCase):
     def test_cancel_does_not_delete(self):
         page_obj = ui.StudentsListPage(self.app)
         sid = db.get_students()[0]["id"]
-        page_obj._confirm_delete(sid, "Кто-то")
+        handler = page_obj._confirm_delete(sid, "Кто-то")
+        handler(None)                                  # клик по иконке -> диалог
         dialog = self.app.page.dialogs[-1]
         cancel_btn = dialog.actions[0]
         cancel_btn.on_click(None)
