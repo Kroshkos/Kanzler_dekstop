@@ -20,6 +20,7 @@ from db_schema import (
     STUDENT_COLUMNS,
     migrate_db,
 )
+import sorting
 
 # ---------------------------------------------------------------------------
 # Путь к БД: по умолчанию рядом с этим файлом (не зависит от cwd).
@@ -177,6 +178,9 @@ def create_user(username: str, password: str) -> bool:
 # ---------------------------------------------------------------------------
 # Студенты
 # ---------------------------------------------------------------------------
+SORTABLE_COLUMNS = set(STUDENT_COLUMNS)  # любые канонические колонки (кроме id)
+
+
 def _clean_student_data(data: dict) -> dict:
     """Оставляет только канонические колонки, пустые строки -> NULL."""
     cleaned: dict = {}
@@ -306,21 +310,12 @@ def delete_student(student_id: int) -> int:
 
 
 def _collation_nocase(locale: str) -> bool:
-    """Пытаемся включить ICU-коллаацию NOCASE (если доступна PyICU)."""
-    try:
-        import icu
-    except ImportError:
-        return False
-    try:
-        coll = icu.Collator.createInstance(icu.Locale(locale))
-        coll.setStrength(icu.Collator.SECONDARY)
+    """Пытаемся включить ICU-коллаацию NOCASE (если доступна PyICU).
 
-        def _cmp(a, b):
-            return coll.compare(str(a), str(b))
-        sqlite3.Connection.create_collation(None, "icu_nocase", _cmp)
-        return True
-    except Exception:
-        return False
+    Реализация перенесена в модуль sorting (опциональная зависимость);
+    функция оставлена как обратная совместимость для старых тестов/кода.
+    """
+    return sorting.has_icu()
 
 
 _USE_ICU = _collation_nocase("ru")
@@ -330,11 +325,11 @@ def _fold(expr: str) -> str:
     """SQL-выражение для регистро/ё-независимого сравнения текста.
 
     Встроенные LOWER/UPPER в SQLite работают только с латиницей, поэтому
-    при недоступности ICU-коллации используется Python-функция lower_ru()
+    при недоступности ICU используется Python-функция lower_ru()
     (полный Unicode-lower + замена 'ё' на 'е').
     """
     if _USE_ICU:
-        return f"{expr} COLLATE icu_nocase"
+        return f"{expr} COLLATE {sorting._COLLATION_NAME}"
     return f"REPLACE(lower_ru({expr}), 'ё', 'е')"
 
 
@@ -356,14 +351,41 @@ def _build_search_cond(search: str):
     return f"{_fold(concat)} LIKE ?", (like,)
 
 
+def _build_order_by(sort_by: str | None, sort_desc: bool) -> str:
+    """SQL ORDER BY по канонической колонке (whitelist — инъекции исключены).
+
+    * TEXT-колонки сортируются «по-человечески»: при доступном PyICU через
+      COLLATE ru_human, иначе встроенной коллацией NOCASE (для латиницы)
+      либо BINARY;
+    * INTEGER-колонки — численно;
+    * NULL всегда в конце (ASC) / в начале (DESC);
+    *sortable id как финальный tie-breaker для стабильной пагинации.
+    """
+    if sort_by not in SORTABLE_COLUMNS or sort_by == "id":
+        return "ORDER BY o_surname, o_name, id"
+    direction = "DESC" if sort_desc else "ASC"
+    nulls = "FIRST" if sort_desc else "LAST"
+    if sort_by in _INTEGER_FIELDS:
+        expr = f"{sort_by} IS NULL, {sort_by}"
+    else:
+        if _USE_ICU:
+            expr = f"{sort_by} COLLATE {sorting._COLLATION_NAME}"
+        else:
+            expr = f"{sort_by} COLLATE NOCASE"
+    return f"ORDER BY {expr} {direction} NULLS {nulls}, id"
+
+
 def get_students(search: str = "", limit: int | None = None,
-                 offset: int = 0) -> list[sqlite3.Row]:
+                 offset: int = 0, sort_by: str | None = None,
+                 sort_desc: bool = False) -> list[sqlite3.Row]:
     """Список студентов; при search фильтрует по ФИО/группе (безопасно).
 
     limit=None — без ограничения выборки; иначе не более `limit` записей,
     начиная со смещения `offset` (для пагинации).
+    sort_by/sort_desc — сортировка по канонической колонке (см. _build_order_by).
     """
     with connect_to_db() as conn:
+        sorting.register_collation(conn)
         if not _USE_ICU:
             conn.create_function("lower_ru", 1, _lower_ru)
         sql = "SELECT * FROM students"
@@ -371,7 +393,7 @@ def get_students(search: str = "", limit: int | None = None,
         if search and search.strip():
             cond, params = _build_search_cond(search)
             sql += f" WHERE {cond}"
-        sql += " ORDER BY o_surname, o_name, id"
+        sql += " " + _build_order_by(sort_by, sort_desc)
         if limit is not None:
             sql += " LIMIT ? OFFSET ?"
             params = params + (int(limit), int(offset))
@@ -427,6 +449,19 @@ def export_students_csv(path: str, search: str = "") -> int:
             writer.writerow(["" if row[c] is None else row[c]
                              for c in CSV_EXPORT_COLUMNS])
     return len(rows)
+
+
+def export_students_xlsx(path: str, search: str = "") -> int:
+    """Выгружает студентов (с учётом поиска) в XLSX; возвращает число строк."""
+    import export
+    return export.export_students_xlsx(path, get_students(search))
+
+
+def export_students_pdf(path: str, search: str = "",
+                        title: str = "Список студентов") -> int:
+    """Выгружает студентов (с учётом поиска) в PDF; возвращает число строк."""
+    import export
+    return export.export_students_pdf(path, get_students(search), title)
 
 
 # ---------------------------------------------------------------------------

@@ -320,9 +320,21 @@ class StudentFormPage(BasePage):
 class StudentsListPage(BasePage):
     PAGE_SIZE = 25
 
+    # Колонки таблицы UI -> колонки БД (None — немасштабируемая колонка)
+    _COLUMN_KEYS = {
+        "ID": "id",
+        "Фамилия": "o_surname",
+        "Имя": "o_name",
+        "Отчество": "o_lastname",
+        "Курс": "o_course",
+        "Группа": "o_group_name",
+    }
+
     def __init__(self, app: "App"):
         super().__init__(app)
         self.page_index = 0
+        self.sort_by: str | None = None   # None — порядок по умолчанию (ФИО)
+        self.sort_desc = False
         self.search_field = ft.TextField(
             label="Поиск по фамилии / имени / группе", width=340,
             on_submit=lambda e: self._search())
@@ -332,15 +344,13 @@ class StudentsListPage(BasePage):
         self.page_info = ft.Text("", size=13)
         self.table = ft.DataTable(
             columns=[
-                ft.DataColumn(ft.Text("ID")),
-                ft.DataColumn(ft.Text("Фамилия")),
-                ft.DataColumn(ft.Text("Имя")),
-                ft.DataColumn(ft.Text("Отчество")),
-                ft.DataColumn(ft.Text("Курс")),
-                ft.DataColumn(ft.Text("Группа")),
-                ft.DataColumn(ft.Text("Действия")),
-            ],
+                ft.DataColumn(ft.Text(title),
+                              on_sort=(self._make_sorter(key)
+                                       if key else None))
+                for title, key in self._COLUMN_KEYS.items()
+            ] + [ft.DataColumn(ft.Text("Действия"))],
             rows=[],
+            sort_ascending=True,
         )
 
         self.controls = [
@@ -364,29 +374,55 @@ class StudentsListPage(BasePage):
             ft.Row(
                 [
                     _menu_button("Обновить", lambda e: self._reload(),
-                                 icon=ft.Icons.REFRESH, width=180),
-                    _menu_button("Экспорт CSV", self._export_csv,
-                                 icon=ft.Icons.DOWNLOAD, width=180),
+                                 icon=ft.Icons.REFRESH, width=170),
+                    _menu_button("Экспорт CSV", lambda e: self._export("csv"),
+                                 icon=ft.Icons.DOWNLOAD, width=170),
+                    _menu_button("Экспорт XLSX", lambda e: self._export("xlsx"),
+                                 icon=ft.Icons.SAVE_ALT, width=170),
+                    _menu_button("Экспорт PDF", lambda e: self._export("pdf"),
+                                 icon=ft.Icons.PICTURE_AS_PDF, width=170),
                     _menu_button("Назад", lambda e: self.go(lambda: KadriWorkPage(self.app)),
-                                 icon=ft.Icons.ARROW_BACK, width=180),
+                                 icon=ft.Icons.ARROW_BACK, width=170),
                 ],
                 alignment=ft.MainAxisAlignment.CENTER,
             ),
         ]
         self._reload(update=False)
 
-    def _export_csv(self, e=None):
+    # Экспорт ----------------------------------------------------------------
+    def _export(self, fmt: str, e=None):
+        """Выгрузка текущего списка (с учётом поиска) в csv/xlsx/pdf."""
         import datetime
         import os
 
-        filename = (f"students_{datetime.date.today():%Y%m%d_%H%M%S}.csv")
+        filename = f"students_{datetime.date.today():%Y%m%d_%H%M%S}.{fmt}"
         path = os.path.join(os.path.expanduser("~"), filename)
+        exporters = {
+            "csv": db.export_students_csv,
+            "xlsx": db.export_students_xlsx,
+            "pdf": db.export_students_pdf,
+        }
         try:
-            n = db.export_students_csv(path, self.search_field.value or "")
+            n = exporters[fmt](path, self.search_field.value or "")
             self.notify(f"Экспортировано {n} записей в {path}")
         except Exception as ex:
             self.status_text.value = f"Ошибка экспорта: {ex}"
             self.flet_page.update()
+
+    # Сортировка ---------------------------------------------------------------
+    def _make_sorter(self, column_key: str):
+        """Возвращает обработчик on_sort для колонки таблицы."""
+        def handler(event):
+            ascending = bool(event.sort_ascending)   # состояние после клика
+            if self.sort_by == column_key:
+                self.sort_desc = not ascending       # повторный клик — реверс
+            else:
+                self.sort_by = column_key
+                self.sort_desc = not ascending
+            self.table.sort_ascending = ascending
+            self.page_index = 0                      # сортировка — с 1-й страницы
+            self._reload()
+        return handler
 
     # Навигация по страницам -------------------------------------------------
     def _total_pages(self, total: int) -> int:
@@ -447,7 +483,8 @@ class StudentsListPage(BasePage):
             if self.page_index >= pages:
                 self.page_index = pages - 1
             students = db.get_students(
-                search, limit=self.PAGE_SIZE, offset=self.page_index * self.PAGE_SIZE)
+                search, limit=self.PAGE_SIZE, offset=self.page_index * self.PAGE_SIZE,
+                sort_by=self.sort_by, sort_desc=self.sort_desc)
         except Exception as ex:
             self.status_text.value = f"Ошибка загрузки: {ex}"
             students, total, pages = [], 0, 1
