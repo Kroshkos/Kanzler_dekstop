@@ -45,6 +45,11 @@ class FakePage:
     def close(self, dialog=None):
         self.closed.append(dialog)
 
+    def remove_snackbars(self):
+        """Убирает показанные SnackBar'ы (имитация поведения реального Flet:
+        предыдущие уведомления не накапливаются в page.dialogs)."""
+        self.dialogs = [d for d in self.dialogs if not isinstance(d, ft.SnackBar)]
+
     def clean(self):
         self.controls = []
 
@@ -225,6 +230,14 @@ class TestStudentsListPage(UiTestCase):
         self._orig_base_dir = db.BASE_DIR
         db.BASE_DIR = tempfile.mkdtemp()
         self.addCleanup(setattr, db, "BASE_DIR", self._orig_base_dir)
+
+    def _create_page(self):
+        """Создаёт страницу списка и очищает счётчик диалогов: конструктор
+        страницы может показать SnackBar (например, «копии не найдены»),
+        тесты должны мерить только события внутри самого теста."""
+        page_obj = ui.StudentsListPage(self.app)
+        self.app.page.dialogs.clear()
+        return page_obj
 
     def test_rows_rendered(self):
         page_obj = ui.StudentsListPage(self.app)
@@ -543,6 +556,11 @@ class TestStudentsListPage(UiTestCase):
         self.assertIsInstance(self.app.shown[-1], ui.StudentsListPage)
 
     def test_restore_button_without_backups_notifies(self):
+        import shutil
+        backups_dir = os.path.join(db.BASE_DIR, "backups")
+        if os.path.isdir(backups_dir):
+            shutil.rmtree(backups_dir)              # гарантируем отсутствие копий
+        self.assertEqual(db.list_backups(), [])
         page_obj = ui.StudentsListPage(self.app)
         btn = self._find_button_by_text(page_obj.controls, "Восстановить из копии")
         before = len(self.app.page.dialogs)
