@@ -22,11 +22,12 @@ from db_schema import (
 )
 
 # ---------------------------------------------------------------------------
-# Путь к БД: по умолчанию рядом с этим файлом (не зависит от cwd),
-# можно переопределить переменной окружения KANZLER_DB.
+# Путь к БД: по умолчанию рядом с этим файлом (не зависит от cwd).
+# Можно переопределить переменной окружения KANZLER_DB или DB_PATH.
 # ---------------------------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.environ.get("KANZLER_DB", os.path.join(BASE_DIR, "kanzler.db"))
+DB_PATH = os.environ.get("KANZLER_DB") or os.environ.get("DB_PATH") \
+    or os.path.join(BASE_DIR, "kanzler.db")
 
 _IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 assert all(_IDENTIFIER_RE.match(c) for c in STUDENT_COLUMNS)
