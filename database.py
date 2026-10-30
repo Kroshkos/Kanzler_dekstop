@@ -420,8 +420,13 @@ def _build_order_by(sort_by: str | None, sort_desc: bool) -> str:
     # и не зависит от поддержки NULLS FIRST/LAST конкретной сборкой SQLite.
     is_empty = f"(CASE WHEN {sort_by} IS NULL OR CAST({sort_by} AS TEXT)='' " \
                f"THEN 0 ELSE 1 END)"
+    # Пустые значения всегда в конце таблицы независимо от направления.
+    # Первый ключ — «заполненность»: при ASC идёт flag ASC (сначала 1),
+    # при DESC — NOT(flag) ASC (сначала заполненные, т.к. NOT(1)=0 < NOT(0)=1).
+    # Вариант "flag DESC, expr DESC" неприменим: SQLite при DESC поднимает
+    # NULL выше '' внутри группы, и порядок групп смешивается.
     null_flag = "" if sort_by == "id" else \
-        (f"-{is_empty}, " if not sort_desc else f"{is_empty}, ")
+        (f"{is_empty}, " if not sort_desc else f"NOT {is_empty}, ")
     if sort_by == "id":
         # сортировка по номеру записи; NULL у id невозможен
         return f"ORDER BY id {direction}"
