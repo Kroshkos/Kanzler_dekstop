@@ -39,7 +39,9 @@ class TestOrderBySql(unittest.TestCase):
         else:
             # фолбэк без ICU — свёртка регистра/ё через lower_ru
             self.assertIn("lower_ru(o_surname)", sql)
-        self.assertTrue(sql.endswith("ASC NULLS LAST, id"))
+        self.assertTrue(sql.endswith("ASC, id"))
+        # пустые значения уходят в конец через флаг IS NULL первым ключом
+        self.assertIn("o_surname IS NULL,", sql)
 
     def test_integer_column_numeric(self):
         sql = db._build_order_by("o_course", True)
@@ -91,6 +93,20 @@ class TestSortingInDb(DbTestCase):
                   db.get_students(sort_by="o_age", sort_desc=True)]
         self.assertIsNone(ages_d[-1])           # NULL остаётся в конце при DESC
         self.assertIsNotNone(ages_d[0])
+
+    def test_empty_text_values_last_both_directions(self):
+        """Пустые TEXT-значения — всегда в конце, и при ASC, и при DESC."""
+        db.add_student({"o_surname": "Б", "o_name": "Т", "o_lastname": "Т",
+                        "o_course": "1", "o_group_name": "Г",
+                        "o_date_of_birth": ""})   # будет NULL
+        asc = [r["o_date_of_birth"] for r in
+               db.get_students(sort_by="o_date_of_birth")]
+        desc = [r["o_date_of_birth"] for r in
+                db.get_students(sort_by="o_date_of_birth", sort_desc=True)]
+        self.assertIsNone(asc[-1])              # без флага IS NULL '' всплыл бы первым
+        self.assertIsNotNone(asc[0])
+        self.assertIsNone(desc[-1])
+        self.assertIsNotNone(desc[0])
 
     def test_injection_via_sort_by_is_harmless(self):
         rows = db.get_students(sort_by="o_surname; DROP TABLE students")

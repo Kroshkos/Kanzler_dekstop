@@ -459,13 +459,16 @@ class StudentsListPage(BasePage):
     def _make_sorter(self, column_key: str):
         """Возвращает обработчик on_sort для колонки таблицы."""
         def handler(event):
-            ascending = bool(event.sort_ascending)   # состояние после клика
-            if self.sort_by == column_key:
-                self.sort_desc = not ascending       # повторный клик — реверс
+            # Flet передаёт в событии ИТОГОвое состояние столбца (после
+            # клика): если порядок изменился относительно нашего — значит
+            # это реверс повторного клика; иначе трактуем событие как
+            # «заданное явно» (первый клик по колонке или FakePage/тесты).
+            if self.sort_by == column_key and bool(event.sort_ascending) != self.table.sort_ascending:
+                self.sort_desc = not self.sort_desc  # реверс направления
             else:
                 self.sort_by = column_key
-                self.sort_desc = not ascending
-            self.table.sort_ascending = ascending
+                self.sort_desc = False
+            self.table.sort_ascending = not self.sort_desc
             self.page_index = 0                      # сортировка — с 1-й страницы
             self._reload()
         return handler
@@ -535,14 +538,15 @@ class StudentsListPage(BasePage):
 
     def _reload(self, e=None, update: bool = True):
         search = self.search_field.value or ""
+        filters = self._current_filters()
         try:
-            total = db.count_students(search)
+            total = db.count_students(search, filters=filters)
             pages = self._total_pages(total)
             if self.page_index >= pages:
                 self.page_index = pages - 1
             students = db.get_students(
                 search, limit=self.PAGE_SIZE, offset=self.page_index * self.PAGE_SIZE,
-                sort_by=self.sort_by, sort_desc=self.sort_desc)
+                sort_by=self.sort_by, sort_desc=self.sort_desc, filters=filters)
         except Exception as ex:
             self.status_text.value = f"Ошибка загрузки: {ex}"
             students, total, pages = [], 0, 1

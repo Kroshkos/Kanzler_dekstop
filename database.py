@@ -413,21 +413,24 @@ def _build_order_by(sort_by: str | None, sort_desc: bool) -> str:
     if sort_by not in SORTABLE_COLUMNS:
         return "ORDER BY o_surname, o_name, id"
     direction = "DESC" if sort_desc else "ASC"
-    nulls = "FIRST" if sort_desc else "LAST"
+    # NULL всегда в конце таблицы независимо от направления: флаг IS NULL —
+    # первым ключом сортировки (NULLS LAST для DESC сам вытолкнул бы пустые
+    # значения наверх).
+    null_flag = f"{sort_by} IS NULL, " if sort_by != "id" else ""
     if sort_by == "id":
         # сортировка по номеру записи; NULL у id невозможен
         return f"ORDER BY id {direction}"
     if sort_by in _INTEGER_FIELDS:
-        # NULL-ы всегда в конце (и при ASC, и при DESC): флаг IS NULL — первым
-        expr = f"{sort_by} IS NULL, {sort_by}"
+        expr = f"{sort_by}"
     elif _USE_ICU:
         expr = f"{sort_by} COLLATE {sorting._COLLATION_NAME}"
     else:
         # «Человеческая» сортировка без ICU: сворачиваем регистр и букву ё
         # (lower_ru + замена 'ё'->'е'), как в поиске; NOCASE сам по себе
-        # кириллицу не понимает.
+        # кириллицу не понимает. Пустые значения (None -> '') при ASC
+        # оказываются первыми — компенсируется флагом IS NULL выше.
         expr = f"REPLACE(lower_ru({sort_by}), 'ё', 'е')"
-    return f"ORDER BY {expr} {direction} NULLS {nulls}, id"
+    return f"ORDER BY {null_flag}{expr} {direction}, id"
 
 
 def _prepare_conn(conn: sqlite3.Connection) -> None:
@@ -576,7 +579,13 @@ def backup_db(dest_dir: str | None = None) -> str:
     dest_dir = dest_dir or os.path.join(BASE_DIR, BACKUP_SUBDIR)
     os.makedirs(dest_dir, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    # уникальное имя: при нескольких копиях в пределах одной секунды
+    # добавляется счётник, чтобы не затирать предыдущий бэкап
     dest_path = os.path.join(dest_dir, f"kanzler_{stamp}.db")
+    counter = 1
+    while os.path.exists(dest_path):
+        dest_path = os.path.join(dest_dir, f"kanzler_{stamp}_{counter}.db")
+        counter += 1
 
     source = connect_to_db()
     try:

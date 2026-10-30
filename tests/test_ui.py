@@ -221,6 +221,10 @@ class TestStudentsListPage(UiTestCase):
         self.app = self.make_app()
         for surname in ("Яковлев", "иванов", "Абрамов"):
             db.add_student(dict(self.BASE, o_surname=surname))
+        # изоляция побочных файлов (бэкапы в BASE_DIR/backups) — временный каталог
+        self._orig_base_dir = db.BASE_DIR
+        db.BASE_DIR = tempfile.mkdtemp()
+        self.addCleanup(setattr, db, "BASE_DIR", self._orig_base_dir)
 
     def test_rows_rendered(self):
         page_obj = ui.StudentsListPage(self.app)
