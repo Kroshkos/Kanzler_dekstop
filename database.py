@@ -186,8 +186,14 @@ def validate_student_data(data: dict) -> list[str]:
 
 
 def add_student(data: dict) -> int:
-    """Вставляет студента, возвращает id новой записи."""
+    """Вставляет студента, возвращает id новой записи.
+
+    Бросает ValueError со списком ошибок, если не заполнены обязательные поля.
+    """
     cleaned = _clean_student_data(data)
+    errors = validate_student_data(cleaned)
+    if errors:
+        raise ValueError("; ".join(errors))
     columns = ", ".join(cleaned.keys())
     placeholders = ", ".join("?" for _ in cleaned)
     with connect_to_db() as conn:
