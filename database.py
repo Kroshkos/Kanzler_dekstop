@@ -13,6 +13,7 @@ import re
 import sqlite3
 
 from db_schema import (
+    INTEGER_FIELDS,
     NOT_NULL_STUDENT_FIELDS,
     SCHEMA_STUDENTS,
     SCHEMA_USERS,
@@ -32,12 +33,8 @@ assert all(_IDENTIFIER_RE.match(c) for c in STUDENT_COLUMNS)
 
 _NOT_NULL_FIELDS = NOT_NULL_STUDENT_FIELDS
 
-_INTEGER_FIELDS = {
-    "o_age", "o_course", "if_number_of_children",
-    "da_score_chemistry", "da_score_biology", "da_score_rusian",
-    "da_score_fp", "da_summary_score", "da_group_number",
-    "da_score_diploma",
-}
+# Числовые поля — единый источник правды в db_schema.INTEGER_FIELDS.
+_INTEGER_FIELDS = INTEGER_FIELDS
 
 # Параметры хеширования паролей. Поддерживаются два формата stored-значения:
 #   новый:  pbkdf2_sha256$<итерации>$<соль hex>$<хеш hex>

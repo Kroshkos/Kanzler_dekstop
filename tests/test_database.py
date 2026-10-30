@@ -116,6 +116,20 @@ class TestUsers(DbTestCase):
 
 
 class TestMigration(unittest.TestCase):
+    """Не наследуется от DbTestCase: эти тесты работают с собственными
+    временными БД (или legacy-схемой), а не со стандартной."""
+
+    def setUp(self):
+        fd, self.path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        self._saved_path = db.DB_PATH
+        db.DB_PATH = self.path
+
+    def tearDown(self):
+        db.DB_PATH = self._saved_path
+        if os.path.exists(self.path):
+            os.unlink(self.path)
+
     def _make_legacy(self, rows=True):
         conn = sqlite3.connect(":memory:")
         cols = ["id INTEGER PRIMARY KEY", "o_surname TEXT NOT NULL",
@@ -146,16 +160,34 @@ class TestMigration(unittest.TestCase):
                          set(db_schema.table_columns(conn, "students")))
 
     def test_users_password_migration(self):
-        conn = db.connect_to_db()  # row_factory=sqlite3.Row, как в приложении
+        """Legacy-БД: таблица users с открытым паролем, таблицы students нет.
+
+        init_db() должен переименовать password -> password_hash и захешить
+        существующие пароли; admin по умолчанию не создаётся (users не пуста).
+        """
+        conn = sqlite3.connect(self.path)
         conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, "
                      "username TEXT UNIQUE, password TEXT)")
         conn.execute("INSERT INTO users (username, password) VALUES ('u1', 'p1')")
         conn.commit()
-        db._ensure_default_user(conn)
-        h = conn.execute(
+        conn.close()
+
+        db.init_db()
+
+        c = db.connect_to_db()
+        cols = [r[1] for r in c.execute("PRAGMA table_info(users)")]
+        self.assertIn("password_hash", cols)
+        self.assertNotIn("password", cols)
+        h = c.execute(
             "SELECT password_hash FROM users WHERE username='u1'").fetchone()[0]
         self.assertTrue(h.startswith("pbkdf2_sha256$"))
         self.assertTrue(db._verify_password("p1", h))
+        self.assertTrue(db.check_user("u1", "p1"))       # старый пароль работает
+        self.assertFalse(db.check_user("u1", "wrong"))
+        # Таблица students создана миграцией
+        tables = [r[0] for r in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")]
+        self.assertIn("students", tables)
 
 
 if __name__ == "__main__":

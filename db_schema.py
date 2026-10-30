@@ -85,12 +85,13 @@ LEGACY_RENAMES = {
 
 # Столбец id задаётся отдельно (PRIMARY KEY AUTOINCREMENT),
 # остальные по умолчанию TEXT, кроме числовых.
-_INTEGER_COLUMNS = {
+INTEGER_FIELDS = INTEGER_COLUMNS = {
     "o_age", "o_course", "if_number_of_children",
     "ld_pasport_series", "ld_pasport_number", "ld_vb_number",
     "ld_vb_contract_number", "ld_education_number", "ld_drl_number",
     "ld_ccv_number", "da_score_chemistry", "da_score_biology",
     "da_score_rusian", "da_score_fp", "da_summary_score", "da_group_number",
+    "da_score_diploma",
 }
 
 
@@ -101,7 +102,7 @@ _NOT_NULL_COLUMNS = NOT_NULL_STUDENT_FIELDS = (
 def _column_ddl(name: str) -> str:
     if name == "id":
         return "id INTEGER PRIMARY KEY AUTOINCREMENT"
-    col_type = "INTEGER" if name in _INTEGER_COLUMNS else "TEXT"
+    col_type = "INTEGER" if name in INTEGER_COLUMNS else "TEXT"
     not_null = " NOT NULL" if name in _NOT_NULL_COLUMNS else ""
     return f"{name} {col_type}{not_null}"
 
