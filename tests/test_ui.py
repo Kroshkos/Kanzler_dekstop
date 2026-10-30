@@ -256,9 +256,9 @@ class TestStudentsListPage(UiTestCase):
         self.assertFalse(page_obj.sort_desc)      # первый клик — всегда ASC
         first = page_obj.table.rows[0].cells[10].content.value
         self.assertEqual(first, "250")            # заполненные в начале при ASC
-        # второй клик по той же колонке — реверс (Flet шлёт sort_ascending=True,
-        # т.к. перед кликом table.sort_ascending был False)
-        Ev.sort_ascending = True
+        # третий клик по той же колонке — реверс (Flet шлёт sort_ascending=False,
+        # т.к. перед кликом table.sort_ascending был True)
+        Ev.sort_ascending = False
         page_obj._make_sorter("da_summary_score")(Ev())
         self.assertTrue(page_obj.sort_desc)
         first = page_obj.table.rows[0].cells[10].content.value
@@ -415,6 +415,141 @@ class TestStudentsListPage(UiTestCase):
         cancel_btn.on_click(None)
         self.assertIsNotNone(db.get_student(sid))
         self.assertIn(dialog, self.app.page.closed)
+
+    # --- диапазонные фильтры ------------------------------------------------
+    def test_range_filters_in_ui(self):
+        db.add_student(dict(self.BASE, o_surname="Старший",
+                            o_date_of_birth="2000-02-02", da_summary_score="300"))
+        db.add_student(dict(self.BASE, o_surname="Младший",
+                            o_date_of_birth="2005-06-06", da_summary_score="150"))
+        page_obj = ui.StudentsListPage(self.app)       # 5 записей всего
+        page_obj.dob_from.value = "2001-01-01"
+        page_obj.score_to.value = "200"
+        page_obj._apply_filter()
+        surnames = [r.cells[1].content.value for r in page_obj.table.rows]
+        self.assertEqual(surnames, ["Младший"])        # пересечение обеих границ
+        self.assertIn("Фильтры:", page_obj.status_text.value)  # примечание активно
+        # «Сброс» очищает и диапазоны
+        page_obj._reset_search(None)
+        self.assertEqual(len(page_obj.table.rows), 5)
+        self.assertEqual(page_obj.dob_from.value, "")
+
+    def test_export_uses_current_range_filters(self):
+        db.add_student(dict(self.BASE, o_surname="Высокий",
+                            da_summary_score="290"))
+        home = tempfile.mkdtemp()
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = home
+        try:
+            page_obj = ui.StudentsListPage(self.app)   # 4 записи
+            page_obj.score_from.value = "250"
+            page_obj._apply_filter()
+            page_obj._export("csv")
+            files = [f for f in os.listdir(home) if f.endswith(".csv")]
+            self.assertEqual(len(files), 1)
+            with open(os.path.join(home, files[0]), encoding="utf-8-sig") as f:
+                lines = [ln.split(";")[1] for ln in f.read().splitlines()[1:]]
+            self.assertEqual(lines, ["Высокий"])       # только он проходит фильтр
+            snackbars = _texts_of_snackbars(self.app.page)
+            self.assertTrue(any("Экспортировано 1" in s for s in snackbars))
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+
+    # --- сохранённые представления --------------------------------------------
+    def test_save_apply_delete_view_flow(self):
+        db.add_student(dict(self.BASE, o_surname="Курс3", o_course="3"))
+        page_obj = ui.StudentsListPage(self.app)
+        # сохраняем текущее состояние через диалог
+        page_obj.course_filter.value = "3"
+        page_obj._apply_filter()
+        page_obj._save_current_view()
+        dialog = self.app.page.dialogs[-1]
+        name_field = dialog.content.controls[1]
+        name_field.value = "Третьи"
+        dialog.actions[-1].on_click(None)              # «Сохранить»
+        self.assertEqual([v["name"] for v in db.list_views()], ["Третьи"])
+        self.assertIn("Представление", _texts_of_snackbars(self.app.page)[-1])
+
+        # новая страница: применяем представление из выпадающего списка
+        page2 = ui.StudentsListPage(self.app)
+        keys = [o.key for o in page2.view_select.options]
+        self.assertIn("Третьи", keys)
+        page2.view_select.value = "Третьи"
+        page2._apply_view()
+        self.assertEqual(page2.course_filter.value, "3")
+        self.assertEqual([r.cells[1].content.value for r in page2.table.rows],
+                         ["Курс3"])
+
+        # удаление
+        page2.view_select.value = "Третьи"
+        page2._delete_view()
+        self.assertEqual(db.list_views(), [])
+
+    def test_apply_view_without_selection_notifies_error(self):
+        page_obj = ui.StudentsListPage(self.app)
+        before = len(self.app.page.dialogs)
+        page_obj.view_select.value = ""
+        page_obj._apply_view()
+        snackbars = _texts_of_snackbars(self.app.page)[before:]
+        self.assertTrue(any("Выберите представление" in s for s in snackbars))
+
+    def test_save_view_empty_name_rejected(self):
+        page_obj = ui.StudentsListPage(self.app)
+        page_obj._save_current_view()
+        dialog = self.app.page.dialogs[-1]
+        dialog.content.controls[1].value = "   "
+        dialog.actions[-1].on_click(None)
+        self.assertEqual(db.list_views(), [])          # ничего не сохранено
+
+    # --- восстановление из копии ----------------------------------------------
+    def _find_button_by_text(self, controls, text):
+        for c in controls:
+            if isinstance(c, ft.FilledButton):
+                value = getattr(c.content, "value", c.content)
+                if value == text:
+                    return c
+            inner = getattr(c, "controls", None)
+            if inner:
+                found = self._find_button_by_text(inner, text)
+                if found:
+                    return found
+        return None
+
+    def test_restore_button_flow(self):
+        page_obj = ui.StudentsListPage(self.app)       # 3 записи (из setUp класса?)
+        # создаём копию кнопкой
+        btn = self._find_button_by_text(page_obj.controls, "Резервная копия")
+        self.assertIsNotNone(btn)
+        btn.on_click(None)
+        src = db.list_backups()[0]["path"]
+        # добавляем лишнего студента — его быть не должно после восстановления
+        db.add_student(dict(self.BASE, o_surname="Новый"))
+        count_before = db.get_student_count()
+
+        btn2 = self._find_button_by_text(page_obj.controls, "Восстановить из копии")
+        self.assertIsNotNone(btn2)
+        btn2.on_click(None)
+        dialog = self.app.page.dialogs[-1]
+        self.assertIsInstance(dialog, ft.AlertDialog)
+        select = dialog.content.controls[1]
+        self.assertIn(src, [o.key for o in select.options])
+        select.value = src
+        dialog.actions[-1].on_click(None)              # «Восстановить»
+        self.assertLess(db.get_student_count(), count_before)
+        found = [s["o_surname"] for s in db.get_students(search="Новый")]
+        self.assertEqual(found, [])                    # «Новый» откатился
+        # после восстановления показана свежая страница списка
+        self.assertIsInstance(self.app.shown[-1], ui.StudentsListPage)
+
+    def test_restore_button_without_backups_notifies(self):
+        page_obj = ui.StudentsListPage(self.app)
+        btn = self._find_button_by_text(page_obj.controls, "Восстановить из копии")
+        before = len(self.app.page.dialogs)
+        btn.on_click(None)
+        self.assertEqual(len(self.app.page.dialogs), before)  # диалога нет
+        snackbars = _texts_of_snackbars(self.app.page)[before:]
+        self.assertTrue(any("не найдены" in s for s in snackbars))
 
 
 if __name__ == "__main__":

@@ -202,6 +202,183 @@ class TestBackup(DbTestCase):
             db.list_backups(tempfile.mkdtemp()), [])
 
 
+class TestRestore(DbTestCase):
+    """Восстановление рабочей БД из резервной копии."""
+
+    BASE = {"o_surname": "Т", "o_name": "Т", "o_lastname": "Т",
+            "o_course": "1", "o_group_name": "Г-1"}
+
+    def test_restore_replaces_working_db(self):
+        db.add_student(dict(self.BASE, o_surname="До"))
+        src = db.backup_db()                    # копия «состояния До»
+        db.add_student(dict(self.BASE, o_surname="После"))
+        self.assertEqual(db.get_student_count(), 2)
+        safety = db.restore_db(src)             # откат к «До»
+        self.assertEqual(db.get_student_count(), 1)
+        self.assertEqual(db.get_students()[0]["o_surname"], "До")
+        # страховочная копия состояния «на момент восстановления» создана
+        self.assertTrue(os.path.isfile(safety))
+        conn = sqlite3.connect(safety)
+        try:
+            n = conn.execute("SELECT COUNT(*) FROM students").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(n, 2)
+
+    def test_restore_rejects_invalid_file(self):
+        bad = tempfile.mktemp(suffix=".db")
+        with open(bad, "w") as f:
+            f.write("это не база данных")
+        try:
+            with self.assertRaises(ValueError):
+                db.restore_db(bad)
+            with self.assertRaises(ValueError):
+                db.restore_db("/nonexistent/path/file.db")
+        finally:
+            os.unlink(bad)
+        # содержимое рабочей БД не пострадало
+        self.assertEqual(db.get_student_count(), 0)
+
+    def test_is_backup_db_checks_students_table(self):
+        tmp = tempfile.mktemp(suffix=".db")
+        conn = sqlite3.connect(tmp)
+        conn.execute("CREATE TABLE other (x)")
+        conn.commit()
+        conn.close()
+        self.assertFalse(db._is_backup_db(tmp))     # валидный SQLite, но без students
+        os.unlink(tmp)
+        self.assertFalse(db._is_backup_db(""))      # пустой путь
+        good = db.backup_db()
+        self.assertTrue(db._is_backup_db(good))
+
+
+class TestRangeFilters(DbTestCase):
+    """Фильтрация по диапазону дат (TEXT ISO) и чисел (INTEGER)."""
+
+    def _seed(self):
+        base = {"o_name": "И", "o_lastname": "О", "o_course": "2",
+                "o_group_name": "А-101"}
+        db.add_student(dict(base, o_surname="Ранний",
+                            o_date_of_birth="1999-05-01", da_summary_score="150"))
+        db.add_student(dict(base, o_surname="Средний",
+                            o_date_of_birth="2002-01-01", da_summary_score="220"))
+        db.add_student(dict(base, o_surname="Поздний",
+                            o_date_of_birth="2005-12-31", da_summary_score="280"))
+        db.add_student(dict(base, o_surname="БезДанных"))   # NULL-и
+
+    def _names(self, filters):
+        return sorted(r["o_surname"] for r in db.get_students(filters=filters))
+
+    def test_dob_between(self):
+        self._seed()
+        got = self._names({"o_date_of_birth_from": "2000-01-01",
+                           "o_date_of_birth_to": "2004-12-31"})
+        self.assertEqual(got, ["Средний"])
+
+    def test_dob_open_bounds(self):
+        self._seed()
+        self.assertEqual(self._names({"o_date_of_birth_from": "2002-01-01"}),
+                         ["Поздний", "Средний"])       # sorted(): П < С
+        self.assertEqual(self._names({"o_date_of_birth_to": "2002-01-01"}),
+                         ["Ранний", "Средний"])
+
+    def test_integer_range_and_null_excluded(self):
+        self._seed()
+        self.assertEqual(self._names({"da_summary_score_from": "200",
+                                      "da_summary_score_to": "260"}),
+                         ["Средний"])
+        # только нижняя граница — «БезДанных» (NULL) отсекается
+        self.assertNotIn("БезДанных", self._names({"da_summary_score_from": "1"}))
+
+    def test_range_tuple_syntax(self):
+        self._seed()
+        self.assertEqual(self._names({"range:o_date_of_birth":
+                                      ("2000-01-01", "2005-12-31")}),
+                         ["Поздний", "Средний"])
+        self.assertEqual(self._names({"range:da_summary_score":
+                                      {"from": 250, "to": None}}),
+                         ["Поздний"])
+
+    def test_garbage_bounds_ignored(self):
+        self._seed()
+        self.assertEqual(len(self._names({"da_summary_score_from": "abc"})), 4)
+        self.assertEqual(len(self._names({"o_date_of_birth_from": "  "})), 4)
+
+    def test_unknown_column_in_range_ignored(self):
+        self._seed()
+        self.assertEqual(len(self._names({"evil_from": "1", "id_to": "5"})), 4)
+
+    def test_range_combined_with_exact_and_search(self):
+        self._seed()
+        got = self._names({"o_course": "2",
+                           "o_date_of_birth_from": "2000-01-01"})
+        self.assertEqual(got, ["Поздний", "Средний"])
+        self.assertEqual(db.count_students(
+            search="средн",
+            filters={"o_date_of_birth_from": "2000-01-01"}), 1)
+
+    def test_export_respects_range_filters(self):
+        self._seed()
+        path = tempfile.mktemp(suffix=".csv")
+        try:
+            n = db.export_students_csv(
+                path, filters={"da_summary_score_from": "200"})
+            self.assertEqual(n, 2)               # Средний и Поздний
+            with open(path, encoding="utf-8-sig") as f:
+                text = f.read()
+            self.assertIn("Средний", text)
+            self.assertNotIn("Ранний", text)
+        finally:
+            os.unlink(path)
+
+
+class TestSavedViews(DbTestCase):
+    """Сохранённые представления списка (search/filters/sort)."""
+
+    def test_save_list_delete_roundtrip(self):
+        vid = db.save_view("Баллы>=200", search="ива",
+                           filters={"o_course": "2", "unknown_col": "x"},
+                           sort_by="da_summary_score", sort_desc=True)
+        views = db.list_views()
+        self.assertEqual(len(views), 1)
+        v = views[0]
+        self.assertEqual(v["name"], "Баллы>=200")
+        self.assertEqual(v["search"], "ива")
+        self.assertEqual(v["filters"], {"o_course": "2"})   # неизвестная колонка выброшена
+        self.assertEqual(v["sort_by"], "da_summary_score")
+        self.assertTrue(v["sort_desc"])
+        self.assertGreater(vid, 0)
+        self.assertEqual(db.delete_view("Баллы>=200"), 1)
+        self.assertEqual(db.list_views(), [])
+
+    def test_save_upserts_same_name(self):
+        db.save_view("Мои", search="a")
+        db.save_view("Мои", search="b", sort_by="o_surname")
+        views = db.list_views()
+        self.assertEqual(len(views), 1)
+        self.assertEqual(views[0]["search"], "b")
+        self.assertEqual(views[0]["sort_by"], "o_surname")
+
+    def test_empty_name_rejected(self):
+        with self.assertRaises(ValueError):
+            db.save_view("   ")
+
+    def test_invalid_sort_by_dropped(self):
+        db.save_view("V", sort_by="; DROP TABLE students")
+        self.assertIsNone(db.list_views()[0]["sort_by"])
+
+    def test_view_can_be_applied_as_filters(self):
+        """Представление воспроизводит выборку: фильтры из него работают как живые."""
+        base = {"o_name": "И", "o_lastname": "О", "o_group_name": "А"}
+        db.add_student(dict(base, o_surname="А", o_course="1"))
+        db.add_student(dict(base, o_surname="Б", o_course="2"))
+        db.save_view("Курс2", filters={"o_course": "2"})
+        v = db.list_views()[0]
+        rows = db.get_students(v["search"], filters=v["filters"],
+                               sort_by=v["sort_by"], sort_desc=v["sort_desc"])
+        self.assertEqual([r["o_surname"] for r in rows], ["Б"])
+
+
 class TestCollationFunctions(unittest.TestCase):
     def test_fold_wraps_column_for_case_insensitive_compare(self):
         conn = sqlite3.connect(":memory:")

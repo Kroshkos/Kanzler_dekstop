@@ -20,10 +20,18 @@ class DbTestCase(unittest.TestCase):
         fd, self.path = tempfile.mkstemp(suffix=".db")
         os.close(fd)
         db.DB_PATH = self.path
+        # изоляция резервных копий: временный BASE_DIR (бэкапы кладутся в
+        # <BASE_DIR>/backups), чтобы тесты не создавали файлы в репозитории
+        self._orig_base_dir = db.BASE_DIR
+        db.BASE_DIR = tempfile.mkdtemp(prefix="kanzler_base_")
         db.init_db()
 
     def tearDown(self):
-        os.unlink(self.path)
+        import shutil
+        shutil.rmtree(db.BASE_DIR, ignore_errors=True)
+        db.BASE_DIR = self._orig_base_dir
+        if os.path.exists(self.path):
+            os.unlink(self.path)
 
 
 class TestStudents(DbTestCase):

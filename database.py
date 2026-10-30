@@ -372,10 +372,55 @@ def _build_filters(filters: dict | None):
     Используется фильтрами «Курс»/«Группа» в UI. Значения параметризуются,
     имена колонок берутся только из whitelist STUDENT_COLUMNS — инъекции
     исключены. Пустые значения игнорируются. Возвращает (sql, params).
+
+    Дополнительно поддерживаются диапазонные фильтры (значения — кортеж
+    (min, max), либо dict {"from": ..., "to": ...}):
+      * keys вида "<колонка>_from" / "<колонка>_to" — нижняя/верхняя граница;
+      * ключ "range:<колонка>" — обе границы сразу.
+    TEXT-колонки предполагают ISO-формат дат (ГГГГ-ММ-ДД), где лексикографическое
+    сравнение совпадает с хронологическим; INTEGER — числовое сравнение.
+    Пустые/None границы пропускаются.
     """
     conds: list[str] = []
     params: list = []
-    for key, value in (filters or {}).items():
+
+    def add_range(column: str, lo, hi):
+        if column not in SORTABLE_COLUMNS or column == "id":
+            return
+        for bound, op in ((lo, ">="), (hi, "<=")):
+            if bound is None or str(bound).strip() == "":
+                continue
+            value = str(bound).strip()
+            if column in _INTEGER_FIELDS:
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    continue  # нечисловое значение границы игнорируем
+            # ''/NULL не должны «проходить» числовые/строковые границы:
+            # условие применяется только к непустым значениям колонки.
+            conds.append(
+                f"({column} IS NOT NULL AND CAST({column} AS TEXT) != ''"
+                f" AND {column} {op} ?)")
+            params.append(value)
+
+    filters = dict(filters or {})
+    # явные диапазоны: range:<колонка> -> (min, max)
+    for key in [k for k in filters if str(k).startswith("range:")]:
+        spec = filters.pop(key)
+        if isinstance(spec, dict):
+            add_range(key[len("range:"):], spec.get("from"), spec.get("to"))
+        elif isinstance(spec, (tuple, list)) and len(spec) == 2:
+            add_range(key[len("range:"):], spec[0], spec[1])
+    # компактный синтаксис: <колонка>_from / <колонка>_to
+    for suffix, is_from in (("_from", True), ("_to", False)):
+        for key in [k for k in filters if str(k).endswith(suffix)]:
+            column = key[: -len(suffix)]
+            bound = filters.pop(key)
+            if column in SORTABLE_COLUMNS and column != "id":
+                add_range(column, bound if is_from else None,
+                          None if is_from else bound)
+    # точные фильтры (то, что осталось)
+    for key, value in filters.items():
         if key not in SORTABLE_COLUMNS or key == "id":
             continue
         if value is None or str(value).strip() == "":
@@ -616,6 +661,137 @@ def list_backups(dest_dir: str | None = None) -> list[dict]:
                           "size": stat.st_size, "mtime": stat.st_mtime})
     items.sort(key=lambda x: x["mtime"], reverse=True)
     return items
+
+
+def _is_backup_db(path: str) -> bool:
+    """Проверяет, что файл — читаемая SQLite-база с таблицей students.
+
+    Защита от восстановления из повреждённого/чужого файла: сначала
+    «пробное» открытие в read-only режиме (file:...?mode=ro), затем
+    проверка схемы и SELECT.
+    """
+    if not path or not os.path.isfile(path):
+        return False
+    uri = f"file:{os.path.abspath(path)}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+    except sqlite3.Error:
+        return False
+    try:
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if "students" not in tables:
+            return False
+        conn.execute("SELECT COUNT(*) FROM students").fetchone()
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+def restore_db(src_path: str) -> str:
+    """Восстанавливает рабочую БД из резервной копии (Online Backup API).
+
+    Перед перезаписью автоматически создаётся «страховочная» копия текущего
+    состояния, так что восстановление обратимо. Возвращает путь к страховочной
+    копии. Бросает ValueError, если src_path не является корректной копией.
+    """
+    if not _is_backup_db(src_path):
+        raise ValueError("Файл не является корректной резервной копией "
+                         "(нет читаемой таблицы students).")
+    safety = backup_db()  # страховка перед перезаписью
+    working = connect_to_db()
+    try:
+        source = sqlite3.connect(src_path)
+        try:
+            source.backup(working)   # атомарно заменяет содержимое рабочей БД
+        finally:
+            source.close()
+        working.commit()
+    finally:
+        working.close()
+    return safety
+
+
+# ---------------------------------------------------------------------------
+# Сохранённые представления списка студентов
+# ---------------------------------------------------------------------------
+SCHEMA_VIEWS = """
+CREATE TABLE IF NOT EXISTS saved_views (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    search TEXT NOT NULL DEFAULT '',
+    filters TEXT NOT NULL DEFAULT '{}',
+    sort_by TEXT,
+    sort_desc INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+"""
+
+
+def save_view(name: str, search: str = "", filters: dict | None = None,
+              sort_by: str | None = None, sort_desc: bool = False) -> int:
+    """Сохраняет текущие параметры списка под именем (перезаписывает старое).
+
+    Значения фильтров нормализуются строками; неизвестные колонки и пустые
+    значения отбрасываются (в представлении хранится только валидное).
+    """
+    from json import dumps
+
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("Название представления не может быть пустым.")
+    clean_filters = {}
+    for key, value in (filters or {}).items():
+        if key in SORTABLE_COLUMNS and key != "id" \
+                and value is not None and str(value).strip():
+            clean_filters[key] = str(value).strip()
+    if sort_by is not None and sort_by not in SORTABLE_COLUMNS:
+        sort_by = None
+    with connect_to_db() as conn:
+        conn.execute(SCHEMA_VIEWS)
+        cur = conn.execute(
+            "INSERT INTO saved_views (name, search, filters, sort_by, sort_desc)"
+            " VALUES (?, ?, ?, ?, ?)"
+            " ON CONFLICT(name) DO UPDATE SET"
+            "  search = excluded.search,"
+            "  filters = excluded.filters,"
+            "  sort_by = excluded.sort_by,"
+            "  sort_desc = excluded.sort_desc",
+            (name, (search or "").strip(), dumps(clean_filters),
+             sort_by, 1 if sort_desc else 0))
+        conn.commit()
+        return cur.lastrowid
+
+
+def list_views() -> list[dict]:
+    """Все сохранённые представления по алфавиту."""
+    from json import loads
+
+    with connect_to_db() as conn:
+        conn.execute(SCHEMA_VIEWS)
+        rows = conn.execute(
+            "SELECT * FROM saved_views ORDER BY name COLLATE NOCASE").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["filters"] = loads(d.get("filters") or "{}")
+        except ValueError:
+            d["filters"] = {}
+        d["sort_desc"] = bool(d.get("sort_desc"))
+        out.append(d)
+    return out
+
+
+def delete_view(name: str) -> int:
+    with connect_to_db() as conn:
+        conn.execute(SCHEMA_VIEWS)
+        cur = conn.execute("DELETE FROM saved_views WHERE name = ?",
+                           ((name or "").strip(),))
+        conn.commit()
+        return cur.rowcount
 
 
 # ---------------------------------------------------------------------------

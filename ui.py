@@ -12,6 +12,8 @@
 не строится из подписей TextField.
 """
 
+import os
+
 import flet as ft
 
 import database as db
@@ -354,6 +356,19 @@ class StudentsListPage(BasePage):
             label="Группа", width=170, value="",
             options=self._filter_options("o_group_name"),
             on_select=lambda e: self._apply_filter())
+        # Диапазонные фильтры: даты в ISO-формате (ГГГГ-ММ-ДД), числа — int.
+        # Пустая граница игнорируется; записи без значения колонки
+        # диапазоном отсекаются.
+        self.dob_from = ft.TextField(label="Дата рождения с", width=150,
+                                     hint_text="2000-01-01")
+        self.dob_to = ft.TextField(label="по", width=150)
+        self.score_from = ft.TextField(label="Суммарный балл от", width=160,
+                                       keyboard_type=ft.KeyboardType.NUMBER)
+        self.score_to = ft.TextField(label="до", width=120,
+                                     keyboard_type=ft.KeyboardType.NUMBER)
+        self.view_select = ft.Dropdown(
+            label="Сохранённые представления", width=230, value="",
+            options=self._view_options())
         self.status_text = ft.Text("", size=13, color="grey")
         self.prev_button = ft.OutlinedButton("← Назад", on_click=self._prev_page)
         self.next_button = ft.OutlinedButton("Вперёд →", on_click=self._next_page)
@@ -373,12 +388,34 @@ class StudentsListPage(BasePage):
             ft.Text("Список студентов", size=24, weight=ft.FontWeight.BOLD),
             ft.Row(
                 [
+                    self.view_select,
+                    ft.OutlinedButton("Применить", icon=ft.Icons.FILTER_ALT,
+                                      on_click=lambda e: self._apply_view()),
+                    ft.OutlinedButton("Сохранить как…", icon=ft.Icons.BOOKMARK_ADD,
+                                      on_click=lambda e: self._save_current_view()),
+                    ft.OutlinedButton("Удалить представление",
+                                      on_click=lambda e: self._delete_view()),
+                ],
+                alignment=ft.MainAxisAlignment.CENTER,
+            ),
+            ft.Row(
+                [
                     self.search_field,
                     self.course_filter,
                     self.group_filter,
                     ft.FilledButton("Найти", icon=ft.Icons.SEARCH,
                                     on_click=lambda e: self._search()),
                     ft.OutlinedButton("Сброс", on_click=lambda e: self._reset_search()),
+                ],
+                alignment=ft.MainAxisAlignment.CENTER,
+            ),
+            ft.Row(
+                [
+                    self.dob_from, self.dob_to,
+                    self.score_from, self.score_to,
+                    ft.OutlinedButton("Применить диапазоны",
+                                      icon=ft.Icons.TUNE,
+                                      on_click=lambda e: self._apply_filter()),
                 ],
                 alignment=ft.MainAxisAlignment.CENTER,
             ),
@@ -401,6 +438,8 @@ class StudentsListPage(BasePage):
                                  icon=ft.Icons.PICTURE_AS_PDF, width=170),
                     _menu_button("Резервная копия", self._backup_db,
                                  icon=ft.Icons.SAVE, width=170),
+                    _menu_button("Восстановить из копии", self._restore_db,
+                                 icon=ft.Icons.FOLDER_OPEN, width=170),
                     _menu_button("Назад", lambda e: self.go(lambda: KadriWorkPage(self.app)),
                                  icon=ft.Icons.ARROW_BACK, width=170),
                 ],
@@ -421,22 +460,138 @@ class StudentsListPage(BasePage):
             pass
         return options
 
+    @staticmethod
+    def _view_options() -> list[ft.dropdown.Option]:
+        """Выпадающий список сохранённых представлений («— не выбрано —» + …)."""
+        options = [ft.dropdown.Option(key="", text="— не выбрано —")]
+        try:
+            for v in db.list_views():
+                options.append(ft.dropdown.Option(key=v["name"], text=v["name"]))
+        except Exception:
+            pass
+        return options
+
+    def _refresh_view_options(self):
+        self.view_select.options = self._view_options()
+        self.view_select.value = ""
+
     def _current_filters(self) -> dict:
-        """Активные точные фильтры {колонка: значение} (пустые не включаются)."""
+        """Активные фильтры {колонка: значение} (пустые не включаются).
+
+        Точные — курс/группа; диапазонные — «<колонка>_from»/«<колонка>_to»
+        для даты рождения и суммарного балла. Порядок ключей фиксирован,
+        чтобы сохранённое представление воспроизводилось дословно.
+        """
         filters = {}
         if (self.course_filter.value or "").strip():
             filters["o_course"] = self.course_filter.value.strip()
         if (self.group_filter.value or "").strip():
             filters["o_group_name"] = self.group_filter.value.strip()
+        for prefix, column in (("dob_", "o_date_of_birth"),
+                               ("score_", "da_summary_score")):
+            lo = getattr(self, f"{prefix}from").value or ""
+            hi = getattr(self, f"{prefix}to").value or ""
+            if lo.strip():
+                filters[f"{column}_from"] = lo.strip()
+            if hi.strip():
+                filters[f"{column}_to"] = hi.strip()
         return filters
+
+    def _set_range_fields(self, filters: dict):
+        """Заполняет поля диапазонов из словаря фильтров представления."""
+        self.dob_from.value = filters.get("o_date_of_birth_from", "")
+        self.dob_to.value = filters.get("o_date_of_birth_to", "")
+        self.score_from.value = filters.get("da_summary_score_from", "")
+        self.score_to.value = filters.get("da_summary_score_to", "")
 
     def _apply_filter(self, e=None):
         self.page_index = 0
         self._reload()
 
+    # Сохранённые представления ------------------------------------------------
+    def _save_current_view(self, e=None):
+        """Сохраняет текущие поиск/фильтры/сортировку под именем."""
+        name_field = ft.TextField(label="Название представления", width=280)
+
+        def do_save(ev=None):
+            name = (name_field.value or "").strip()
+            if not name:
+                self.notify("Название не может быть пустым.", error=True)
+                return
+            try:
+                db.save_view(name, search=self.search_field.value or "",
+                             filters=self._current_filters(),
+                             sort_by=self.sort_by, sort_desc=self.sort_desc)
+            except Exception as ex:
+                self.notify(f"Ошибка сохранения: {ex}", error=True)
+                return
+            self.flet_page.close(dialog)
+            self._refresh_view_options()
+            self.view_select.value = name
+            self.notify(f"Представление «{name}» сохранено.")
+            self.flet_page.update()
+
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Сохранить представление"),
+            content=ft.Column([
+                ft.Text("Текущие поиск, фильтры и сортировка будут сохранены "
+                        "под этим именем."),
+                name_field,
+            ], tight=True, spacing=10),
+            actions=[
+                ft.TextButton("Отмена",
+                              on_click=lambda ev: self.flet_page.close(dialog)),
+                ft.FilledButton("Сохранить", on_click=do_save),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        self.flet_page.show_dialog(dialog)
+
+    def _apply_view(self, e=None):
+        """Восстанавливает параметры списка из выбранного представления."""
+        name = (self.view_select.value or "").strip()
+        if not name:
+            self.notify("Выберите представление из списка.", error=True)
+            return
+        view = next((v for v in db.list_views() if v["name"] == name), None)
+        if view is None:
+            self.notify(f"Представление «{name}» не найдено.", error=True)
+            return
+        self.search_field.value = view.get("search") or ""
+        filters = view.get("filters") or {}
+        self.course_filter.value = filters.get("o_course", "")
+        self.group_filter.value = filters.get("o_group_name", "")
+        self._set_range_fields(filters)
+        self.sort_by = view.get("sort_by")
+        self.sort_desc = bool(view.get("sort_desc"))
+        self.table.sort_ascending = not self.sort_desc
+        self.page_index = 0
+        self._reload()
+        self.notify(f"Применено представление «{name}».")
+
+    def _delete_view(self, e=None):
+        name = (self.view_select.value or "").strip()
+        if not name:
+            self.notify("Выберите представление для удаления.", error=True)
+            return
+        try:
+            n = db.delete_view(name)
+        except Exception as ex:
+            self.notify(f"Ошибка удаления: {ex}", error=True)
+            return
+        self._refresh_view_options()
+        self.notify(f"Представление «{name}» удалено."
+                    if n else f"Представление «{name}» не найдено.")
+        self.flet_page.update()
+
     # Экспорт ----------------------------------------------------------------
     def _export(self, fmt: str, e=None):
-        """Выгрузка текущего списка (с учётом поиска/фильтров) в csv/xlsx/pdf."""
+        """Выгрузка текущего списка (с учётом поиска/фильтров) в csv/xlsx/pdf.
+
+        В фильтрах сохраняется порядок ключей — так представление «из
+        сохранённого» восстанавливается без перестановки полей.
+        """
         import datetime
         import os
 
@@ -498,6 +653,9 @@ class StudentsListPage(BasePage):
         self.search_field.value = ""
         self.course_filter.value = ""
         self.group_filter.value = ""
+        for field in (self.dob_from, self.dob_to,
+                      self.score_from, self.score_to):
+            field.value = ""
         self._search()
 
     def _edit(self, student_id: int):
@@ -513,6 +671,60 @@ class StudentsListPage(BasePage):
         except Exception as ex:
             self.status_text.value = f"Ошибка создания резервной копии: {ex}"
             self.flet_page.update()
+
+    def _restore_db(self, e=None):
+        """Показывает диалог выбора копии; восстановление — только после подтверждения."""
+        backups = []
+        try:
+            backups = db.list_backups()
+        except Exception as ex:
+            self.notify(f"Не удалось список копий: {ex}", error=True)
+            return
+        if not backups:
+            self.notify("Резервные копии не найдены (папка backups пуста).",
+                        error=True)
+            return
+
+        options = [ft.dropdown.Option(key=b["path"],
+                                      text=f"{b['name']} "
+                                           f"({b['size'] // 1024} КБ)")
+                   for b in backups]
+        select = ft.Dropdown(label="Копия", width=360, value=options[0].key,
+                             options=options)
+
+        def do_restore(ev=None):
+            src = select.value or ""
+            try:
+                safety = db.restore_db(src)
+            except Exception as ex:
+                self.flet_page.close(dialog)
+                self.notify(f"Ошибка восстановления: {ex}", error=True)
+                return
+            self.flet_page.close(dialog)
+            # после замены БД выпадающие списки значений устарели —
+            # пересоздаём страницу с актуальными данными
+            self.notify(f"БД восстановлена из {os.path.basename(src)}. "
+                        f"Страховочная копия текущего состояния: {safety}")
+            self.go(lambda: StudentsListPage(self.app))
+
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Восстановление из резервной копии"),
+            content=ft.Column([
+                ft.Text("Внимание: текущая база будет заменена содержимым "
+                        "выбранной копии. Перед перезаписью автоматически "
+                        "создаётся страховочная копия текущего состояния."),
+                select,
+            ], tight=True, spacing=10),
+            actions=[
+                ft.TextButton("Отмена",
+                              on_click=lambda ev: self.flet_page.close(dialog)),
+                ft.FilledButton("Восстановить", icon=ft.Icons.RESTORE,
+                                on_click=do_restore),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        self.flet_page.show_dialog(dialog)
 
     def _confirm_delete(self, student_id: int, full_name: str):
         """Возвращает обработчик клика по иконке удаления.
