@@ -1,19 +1,13 @@
-import flet as ft
-from ui import LoginPage
-from database import init_db
+"""Точка входа приложения «Канцлер».
 
-def main(page: ft.Page):
-    # Инициализация базы данных
-    init_db()
+Запуск:  python main.py            (десктоп-окно Flet)
+         flet run main.py          (альтернатива)
 
-    # Настройка страницы
-    page.title = "Канцлер"
-    page.vertical_alignment = ft.MainAxisAlignment.CENTER
-    page.horizontal_alignment = ft.CrossAxisAlignment.CENTER
-    page.padding = 20
+Путь к базе данных по умолчанию — рядом с этим файлом; можно переопределить
+переменной окружения KANZLER_DB.
+"""
 
-    # Отображение страницы входа
-    page.add(LoginPage(page))
+from ui import run
 
-# Запуск приложения
-ft.app(target=main)
+if __name__ == "__main__":
+    run()

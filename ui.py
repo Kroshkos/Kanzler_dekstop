@@ -1,296 +1,415 @@
+"""UI-слой приложения «Канцлер» (Flet 1.x).
+
+Архитектура:
+  * App — точка входа, хранит состояние сессии и переключает страницы
+    через page.clean()/page.add() (одна активная страница);
+  * BasePage — общий предок страниц (навигация, уведомления SnackBar);
+  * Страницы: LoginPage, MenuPage, KadriWorkPage, StudentFormPage
+    (добавление/редактирование), StudentsListPage, StudiWorkPage, VprWorkPage.
+
+Все имена полей формы соответствуют каноническим колонкам БД
+(database.STUDENT_FORM_SECTIONS) — маппинг «метка -> колонка» больше
+не строится из подписей TextField.
+"""
+
 import flet as ft
-from database import add_student, get_students, check_user, execute_query
 
-# Страница входа
-class LoginPage(ft.Column):
-    def __init__(self, page):
-        super().__init__()
-        self.page = page
-        self.username = ft.TextField(label="Имя пользователя", width=300)
-        self.password = ft.TextField(label="Пароль", width=300, password=True)
-        self.login_button = ft.ElevatedButton("Войти", on_click=self.login_click)
-        self.error_text = ft.Text(color="red")
-
-        if self.page is None:
-            raise ValueError("Page is null")
-        if self.username is None:
-            raise ValueError("Username is null")
-        if self.password is None:
-            raise ValueError("Password is null")
-        if self.login_button is None:
-            raise ValueError("Login button is null")
-        if self.error_text is None:
-            raise ValueError("Error text is null")
-
-        self.controls = [
-            ft.Text("Вход в систему", size=20, weight="bold"),
-            self.username,
-            self.password,
-            self.login_button,
-            self.error_text
-        ]
-
-    # Обработчик нажатия кнопки "Войти"
-    def login_click(self, e):
-        try:
-            username = self.username.value.strip() if self.username and self.username.value else None
-            password = self.password.value.strip() if self.password and self.password.value else None
-
-            if not username or not password:
-                self.error_text.value = "Заполните все поля"
-            else:
-                user = check_user(username, password)
-                if user:
-                    self.page.controls.clear()
-                    self.page.add(KantslerApp(self.page))
-                else:
-                    self.error_text.value = "Неверное имя пользователя или пароль"
-
-            self.page.update()
-        except Exception as ex:
-            self.error_text.value = f"Произошла ошибка: {ex}"
-            self.page.update()
-
-# Основная страница приложения
-class KantslerApp(ft.Column):
-    def __init__(self, page):
-        super().__init__()
-        if page is None:
-            raise ValueError("Page is null")
-        self.page = page
-        self.kadri_button = ft.ElevatedButton("Кадровая работа", width=300, on_click=self.kadri_work_click)
-        self.studi_button = ft.ElevatedButton("Учебная работа", width=300, on_click=self.studi_work_click)
-        self.vpr_button = ft.ElevatedButton("Военно-политическая работа", width=300, on_click=self.vpr_click)
-
-        if self.kadri_button is None:
-            raise ValueError("Kadri button is null")
-        if self.studi_button is None:
-            raise ValueError("Studi button is null")
-        if self.vpr_button is None:
-            raise ValueError("Vpr button is null")
-
-        self.controls = [
-            ft.Text("Главное меню", size=20, weight="bold"),
-            self.kadri_button,
-            self.studi_button,
-            self.vpr_button,
-            ft.Divider()
-        ]
+import database as db
 
 
-    # Обработчик нажатия кнопки "Кадровая работа"
-    def kadri_work_click(self, e):
-        if self.page:
-            self.page.controls.clear()
-            self.page.add(KadriWorkPage(self.page))
-            self.page.update()
+# ---------------------------------------------------------------------------
+# Базовая страница
+# ---------------------------------------------------------------------------
+class BasePage(ft.Column):
+    def __init__(self, app: "App"):
+        super().__init__(
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            spacing=12,
+            width=float("inf"),
+        )
+        self.app = app
 
-    # Обработчик нажатия кнопки "Учебная работа"
-    def studi_work_click(self, e):
-        self.page.controls.clear()
-        self.page.add(StudiWorkPage(self.page))
-        self.page.update()
+    # Навигация -------------------------------------------------------------
+    @property
+    def flet_page(self):
+        """Настоящий ft.Page.
 
-    # Обработчик нажатия кнопки "Военно-политическая работа"
-    def vpr_click(self, e):
-        self.page.controls.clear()
-        self.page.add(VprWorkPage(self.page))
-        self.page.update()
+        Не используем имя self.page: в Flet 1.x это read-only свойство
+        Control, возвращающее Page из дерева родителелей (или RuntimeError,
+        если контрол ещё не добавлен на страницу).
+        """
+        return self.app.page
 
-# Страница "Кадровая работа"
-class KadriWorkPage(ft.Column):
-    def __init__(self, page):
-        super().__init__()
-        if page is None:
-            raise ValueError("Page is null")
-        self.page = page
-        self.add_student_button = ft.ElevatedButton("Добавить студента", width=300, on_click=self.add_student_click)
-        self.show_students_button = ft.ElevatedButton("Показать студентов", width=300, on_click=self.show_students_click)
-        self.back_button = ft.ElevatedButton("Назад", on_click=self.back_click)
+    def go(self, builder):
+        """Переход на страницу: builder() -> BasePage."""
+        self.app.show(builder())
 
-        if self.add_student_button is None:
-            raise ValueError("Add student button is null")
-        if self.show_students_button is None:
-            raise ValueError("Show students button is null")
-        if self.back_button is None:
-            raise ValueError("Back button is null")
-
-        self.controls = [
-            ft.Text("Кадровая работа", size=20, weight="bold"),
-            self.add_student_button,
-            self.show_students_button,
-            self.back_button
-        ]
-
-    # Обработчик нажатия кнопки "Добавить студента"
-    def add_student_click(self, e):
-        self.page.controls.clear()
-        self.page.add(AddStudentPage(self.page))
-        self.page.update()
-
-    # Обработчик нажатия кнопки "Показать студентов"
-    def show_students_click(self, e):
-        self.page.controls.clear()
-        self.page.add(ShowStudentsPage(self.page))
-        self.page.update()
-
-    # Обработчик нажатия кнопки "Назад"
-    def back_click(self, e):
-        self.page.controls.clear()
-        self.page.add(KantslerApp(self.page))
-        self.page.update()
-
-class AddStudentPage(ft.Column):
-    def __init__(self, page):
-        super().__init__()
-        self.page = page
-
-        # Секции для ввода данных
-        self.general_section = self.create_section("Общие данные", [
-            ft.TextField(label="Фамилия"),
-            ft.TextField(label="Имя"),
-            ft.TextField(label="Отчество"),
-            ft.TextField(label="Пол"),
-            ft.TextField(label="Возраст"),
-            ft.TextField(label="Курс"),
-            ft.TextField(label="Группа"),
-            ft.TextField(label="Дата рождения"),
-            ft.TextField(label="Место рождения"),
-            ft.TextField(label="Гражданство"),
-            ft.TextField(label="Национальность"),
-            ft.TextField(label="Вероисповедание"),
-            ft.TextField(label="Семейное положение"),
-            ft.TextField(label="Место жительства"),
-            ft.TextField(label="Номер телефона"),
-            ft.TextField(label="Электронная почта")
-        ])
-
-        self.passport_section = self.create_section("Личные документы: Паспорт", [
-            ft.TextField(label="Серия паспорта"),
-            ft.TextField(label="Номер паспорта"),
-            ft.TextField(label="Дата выдачи паспорта"),
-            ft.TextField(label="Код подразделения"),
-            ft.TextField(label="Кем выдан паспорт"),
-            ft.TextField(label="Дети (если есть)")
-        ])
-
-        self.vb_section = self.create_section("Личные документы: Военный билет", [
-            ft.TextField(label="Серия военного билета"),
-            ft.TextField(label="Номер военного билета"),
-            ft.TextField(label="Дата выдачи военного билета"),
-            ft.TextField(label="Кем выдан военный билет")
-        ])
-
-        # Кнопки
-        self.add_button = ft.ElevatedButton("Добавить", on_click=self.add_student_click)
-        self.back_button = ft.ElevatedButton("Назад", on_click=self.back_click)
-
-        self.controls = [
-            ft.Text("Добавить студента", size=20, weight="bold"),
-            self.general_section,
-            self.passport_section,
-            self.vb_section,
-            ft.Divider(),
-            self.add_button,
-            self.back_button
-        ]
-
-    def create_section(self, title, fields):
-        return ft.ExpansionPanel(
-            header=ft.Text(title, weight="bold"),
-            content=ft.Column(fields, spacing=10)
+    def notify(self, message: str, error: bool = False):
+        self.flet_page.show_dialog(
+            ft.SnackBar(
+                ft.Text(message, color="white"),
+                bgcolor="#c62828" if error else "#2e7d32",
+            )
         )
 
-    # Обработчик нажатия кнопки "Добавить"
-    def add_student_click(self, e):
-        # Сбор данных из секций
-        general_data = {field.label: field.value for field in self.general_section.content.controls}
-        passport_data = {field.label: field.value for field in self.passport_section.content.controls}
-        vb_data = {field.label: field.value for field in self.vb_section.content.controls}
 
-        # Объединение данных в один словарь
-        data = {**general_data, **passport_data, **vb_data}
-        columns = ", ".join(data.keys())
-        placeholders = ", ".join(["?" for _ in data.values()])
-        query = f"INSERT INTO students ({columns}) VALUES ({placeholders})"
+def _menu_button(text: str, on_click, icon=None, width: float = 320) -> ft.FilledButton:
+    return ft.FilledButton(
+        content=text,
+        icon=icon,
+        on_click=on_click,
+        width=width,
+    )
 
-        execute_query(query, tuple(data.values()))
 
-        self.page.snack_bar = ft.SnackBar(ft.Text("Студент добавлен!"))
-        self.page.snack_bar.open = True
-        self.page.update()
-
-    # Обработчик нажатия кнопки "Назад"
-    def back_click(self, e):
-        self.page.controls.clear()
-        self.page.add(KadriWorkPage(self.page))
-        self.page.update()
-
-# Страница "Показать студентов"
-class ShowStudentsPage(ft.Column):
-    def __init__(self, page):
-        super().__init__()
-        self.page = page
-        self.back_button = ft.ElevatedButton("Назад", on_click=self.back_click)
+# ---------------------------------------------------------------------------
+# Страница входа
+# ---------------------------------------------------------------------------
+class LoginPage(BasePage):
+    def __init__(self, app: "App"):
+        super().__init__(app)
+        self.username = ft.TextField(
+            label="Имя пользователя", width=300, autofocus=True)
+        self.password = ft.TextField(
+            label="Пароль", width=300, password=True, can_reveal_password=True,
+            on_submit=self._login)
+        self.error_text = ft.Text("", color="red", size=13)
 
         self.controls = [
-            ft.Text("Список студентов", size=20, weight="bold"),
-            ft.DataGrid(
-                columns=[
-                    ft.DataColumn(label="ID"),
-                    ft.DataColumn(label="Имя"),
-                    ft.DataColumn(label="Фамилия"),
-                    ft.DataColumn(label="Отчество"),
-                    ft.DataColumn(label="Курс набора"),
-                    ft.DataColumn(label="Группа")
+            ft.Text("Канцлер", size=32, weight=ft.FontWeight.BOLD),
+            ft.Text("Вход в систему", size=18),
+            self.username,
+            self.password,
+            _menu_button("Войти", self._login, icon=ft.Icons.LOGIN),
+            self.error_text,
+        ]
+
+    def _login(self, e=None):
+        username = (self.username.value or "").strip()
+        password = (self.password.value or "").strip()
+        if not username or not password:
+            self.error_text.value = "Заполните все поля"
+            self.flet_page.update()
+            return
+        try:
+            if db.check_user(username, password):
+                self.app.logged_in = True
+                self.go(lambda: MenuPage(self.app))
+            else:
+                self.error_text.value = "Неверное имя пользователя или пароль"
+                self.flet_page.update()
+        except Exception as ex:  # показываем текст ошибки вместо падения
+            self.error_text.value = f"Ошибка: {ex}"
+            self.flet_page.update()
+
+
+# ---------------------------------------------------------------------------
+# Главное меню
+# ---------------------------------------------------------------------------
+class MenuPage(BasePage):
+    def __init__(self, app: "App"):
+        super().__init__(app)
+        self.count_text = ft.Text(size=14, color="grey")
+        self._refresh_count()
+
+        self.controls = [
+            ft.Text("Главное меню", size=24, weight=ft.FontWeight.BOLD),
+            self.count_text,
+            ft.Container(ft.Divider(), width=320),
+            _menu_button("Кадровая работа",
+                         lambda e: self.go(lambda: KadriWorkPage(self.app)),
+                         icon=ft.Icons.PEOPLE),
+            _menu_button("Учебная работа",
+                         lambda e: self.go(lambda: StudiWorkPage(self.app)),
+                         icon=ft.Icons.SCHOOL),
+            _menu_button("Военно-политическая работа",
+                         lambda e: self.go(lambda: VprWorkPage(self.app)),
+                         icon=ft.Icons.SHIELD),
+            ft.Container(ft.Divider(), width=320),
+            _menu_button("Выйти", lambda e: self._logout(),
+                         icon=ft.Icons.LOGOUT, width=320),
+        ]
+
+    def _refresh_count(self):
+        try:
+            self.count_text.value = f"Всего курсантов в базе: {db.get_student_count()}"
+        except Exception:
+            self.count_text.value = ""
+
+    def _logout(self, e=None):
+        self.app.logged_in = False
+        self.go(lambda: LoginPage(self.app))
+
+
+# ---------------------------------------------------------------------------
+# Кадровая работа
+# ---------------------------------------------------------------------------
+class KadriWorkPage(BasePage):
+    def __init__(self, app: "App"):
+        super().__init__(app)
+        self.controls = [
+            ft.Text("Кадровая работа", size=24, weight=ft.FontWeight.BOLD),
+            _menu_button("Добавить студента",
+                         lambda e: self.go(lambda: StudentFormPage(self.app)),
+                         icon=ft.Icons.PERSON_ADD),
+            _menu_button("Показать студентов",
+                         lambda e: self.go(lambda: StudentsListPage(self.app)),
+                         icon=ft.Icons.LIST_ALT),
+            _menu_button("Назад", lambda e: self.go(lambda: MenuPage(self.app)),
+                         icon=ft.Icons.ARROW_BACK),
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Форма добавления / редактирования студента
+# ---------------------------------------------------------------------------
+class StudentFormPage(BasePage):
+    def __init__(self, app: "App", student_id: int | None = None):
+        super().__init__(app)
+        self.student_id = student_id
+
+        existing = {}
+        if student_id is not None:
+            row = db.get_student(student_id)
+            if row is not None:
+                existing = dict(row)
+
+        title = ("Редактирование студента" if student_id is not None
+                 else "Добавить студента")
+        self.error_text = ft.Text("", color="red", size=13)
+
+        # column -> TextField
+        self.fields: dict[str, ft.TextField] = {}
+        panels: list[ft.ExpansionPanel] = []
+        for index, (section_title, columns) in enumerate(db.STUDENT_FORM_SECTIONS):
+            text_fields = []
+            for column, label in columns:
+                required = column in db._NOT_NULL_FIELDS
+                tf = ft.TextField(
+                    label=f"{label} *" if required else label,
+                    value="" if existing.get(column) is None else str(existing[column]),
+                    keyboard_type=(ft.KeyboardType.NUMBER
+                                   if column in db._INTEGER_FIELDS
+                                   else ft.KeyboardType.TEXT),
+                    width=280,
+                )
+                self.fields[column] = tf
+                text_fields.append(tf)
+            panels.append(ft.ExpansionPanel(
+                key=ft.ValueKey(f"panel_{index}"),
+                header=ft.Text(section_title, weight=ft.FontWeight.BOLD),
+                expanded=(index == 0),
+                can_tap_header=True,
+                content=ft.Column(text_fields, spacing=8, scroll=ft.ScrollMode.AUTO,
+                                  height=320 if len(text_fields) > 5 else None),
+            ))
+
+        save_label = "Сохранить" if student_id is not None else "Добавить"
+        self.controls = [
+            ft.Text(title, size=24, weight=ft.FontWeight.BOLD),
+            ft.Text("Поля, отмеченные *, обязательны для заполнения.",
+                    size=12, color="grey"),
+            self.error_text,
+            ft.ExpansionPanelList(controls=panels, expand_icon_color=ft.Colors.BLUE),
+            ft.Row(
+                [
+                    _menu_button(save_label, self._save, icon=ft.Icons.SAVE, width=180),
+                    _menu_button("Отмена", self._cancel,
+                                 icon=ft.Icons.CANCEL, width=180),
                 ],
-                rows=[
-                    ft.DataRow(cells=[ft.DataCell(str(student.id)), ft.DataCell(student.name), ft.DataCell(student.surname), ft.DataCell(student.lastname), ft.DataCell(str(student.course)), ft.DataCell(student.group_name)]) for student in get_students()
-                ]
+                alignment=ft.MainAxisAlignment.CENTER,
+                spacing=12,
             ),
-            self.back_button
         ]
 
-    # Обработчик нажатия кнопки "Назад"
-    def back_click(self, e):
-        self.page.controls.clear()        
-        self.page.add(KadriWorkPage(self.page))
-        self.page.update()
+    def _collect_data(self) -> dict:
+        return {column: field.value for column, field in self.fields.items()}
+
+    def _save(self, e=None):
+        data = self._collect_data()
+        errors = db.validate_student_data(data)
+        if errors:
+            self.error_text.value = "\n".join(errors)
+            self.flet_page.update()
+            return
+        try:
+            if self.student_id is None:
+                new_id = db.add_student(data)
+                self.notify(f"Студент добавлен (id {new_id}).")
+            else:
+                db.update_student(self.student_id, data)
+                self.notify("Изменения сохранены.")
+            self.go(lambda: StudentsListPage(self.app))
+        except Exception as ex:
+            self.error_text.value = f"Ошибка сохранения: {ex}"
+            self.flet_page.update()
+
+    def _cancel(self, e=None):
+        if self.student_id is not None:
+            self.go(lambda: StudentsListPage(self.app))
+        else:
+            self.go(lambda: KadriWorkPage(self.app))
 
 
-# Страница "Учебная работа"
-class StudiWorkPage(ft.Column):
-    def __init__(self, page):
-        super().__init__()
-        self.page = page            
-        self.back_button = ft.ElevatedButton("Назад", on_click=self.back_click)
+# ---------------------------------------------------------------------------
+# Список студентов
+# ---------------------------------------------------------------------------
+class StudentsListPage(BasePage):
+    PAGE_SIZE = 25
+
+    def __init__(self, app: "App"):
+        super().__init__(app)
+        self.search_field = ft.TextField(
+            label="Поиск по фамилии / имени / группе", width=340,
+            on_submit=lambda e: self._reload())
+        self.status_text = ft.Text("", size=13, color="grey")
+        self.table = ft.DataTable(
+            columns=[
+                ft.DataColumn(ft.Text("ID")),
+                ft.DataColumn(ft.Text("Фамилия")),
+                ft.DataColumn(ft.Text("Имя")),
+                ft.DataColumn(ft.Text("Отчество")),
+                ft.DataColumn(ft.Text("Курс")),
+                ft.DataColumn(ft.Text("Группа")),
+                ft.DataColumn(ft.Text("Действия")),
+            ],
+            rows=[],
+        )
 
         self.controls = [
-            ft.Text("Учебная работа", size=20, weight="bold"),
-            self.back_button    
+            ft.Text("Список студентов", size=24, weight=ft.FontWeight.BOLD),
+            ft.Row(
+                [
+                    self.search_field,
+                    ft.FilledButton("Найти", icon=ft.Icons.SEARCH,
+                                    on_click=lambda e: self._reload()),
+                    ft.OutlinedButton("Сброс", on_click=lambda e: self._reset_search()),
+                ],
+                alignment=ft.MainAxisAlignment.CENTER,
+            ),
+            ft.Row(
+                [ft.Text("⚠ Кнопки ✏/🗑 работают после обновления списка (перезахода на страницу).",
+                         size=11, color="grey")],
+                visible=False,
+            ),
+            self.status_text,
+            ft.Column([self.table], scroll=ft.ScrollMode.AUTO, width=float("inf")),
+            ft.Row(
+                [
+                    _menu_button("Обновить", lambda e: self._reload(),
+                                 icon=ft.Icons.REFRESH, width=180),
+                    _menu_button("Назад", lambda e: self.go(lambda: KadriWorkPage(self.app)),
+                                 icon=ft.Icons.ARROW_BACK, width=180),
+                ],
+                alignment=ft.MainAxisAlignment.CENTER,
+            ),
         ]
+        self._reload(update=False)
 
-    # Обработчик нажатия кнопки "Назад" 
-    def back_click(self, e):
-        self.page.controls.clear()
-        self.page.add(KantslerApp(self.page))
-        self.page.update()
+    def _reset_search(self, e=None):
+        self.search_field.value = ""
+        self._reload()
 
-# Страница "Военно-политическая работа"
-class VprWorkPage(ft.Column):
-    def __init__(self, page):
-        super().__init__()
-        self.page = page            
-        self.back_button = ft.ElevatedButton("Назад", on_click=self.back_click)
+    def _edit(self, student_id: int):
+        def handler(e=None):
+            self.go(lambda: StudentFormPage(self.app, student_id=student_id))
+        return handler
 
+    def _delete(self, student_id: int):
+        def handler(e=None):
+            try:
+                db.delete_student(student_id)
+                self.notify(f"Студент id {student_id} удалён.")
+                self._reload()
+            except Exception as ex:
+                self.status_text.value = f"Ошибка удаления: {ex}"
+                self.flet_page.update()
+        return handler
+
+    def _reload(self, e=None, update: bool = True):
+        try:
+            students = db.get_students(self.search_field.value or "")
+        except Exception as ex:
+            self.status_text.value = f"Ошибка загрузки: {ex}"
+            students = []
+        rows = []
+        for s in students[: self.PAGE_SIZE]:
+            rows.append(ft.DataRow(cells=[
+                ft.DataCell(ft.Text(str(s["id"]))),
+                ft.DataCell(ft.Text(s["o_surname"] or "")),
+                ft.DataCell(ft.Text(s["o_name"] or "")),
+                ft.DataCell(ft.Text(s["o_lastname"] or "")),
+                ft.DataCell(ft.Text(str(s["o_course"] or ""))),
+                ft.DataCell(ft.Text(s["o_group_name"] or "")),
+                ft.DataCell(ft.Row([
+                    ft.IconButton(icon=ft.Icons.EDIT, tooltip="Редактировать",
+                                  on_click=self._edit(s["id"])),
+                    ft.IconButton(icon=ft.Icons.DELETE, tooltip="Удалить",
+                                  on_click=self._delete(s["id"])),
+                ])),
+            ]))
+        self.table.rows = rows
+        more = "" if len(students) <= self.PAGE_SIZE else \
+            f" Показаны первые {self.PAGE_SIZE} из {len(students)}."
+        self.status_text.value = f"Найдено записей: {len(students)}.{more}"
+        if update:
+            self.flet_page.update()
+
+
+# ---------------------------------------------------------------------------
+# Заглушки остальных разделов
+# ---------------------------------------------------------------------------
+class _PlaceholderPage(BasePage):
+    def __init__(self, app: "App", title: str):
+        super().__init__(app)
         self.controls = [
-            ft.Text("Военно-политическая работа", size=20, weight="bold"),
-            self.back_button
+            ft.Text(title, size=24, weight=ft.FontWeight.BOLD),
+            ft.Text("Раздел находится в разработке.", color="grey"),
+            _menu_button("Назад", lambda e: self.go(lambda: MenuPage(self.app)),
+                         icon=ft.Icons.ARROW_BACK),
         ]
 
-    # Обработчик нажатия кнопки "Назад"
-    def back_click(self, e):
-        self.page.controls.clear()
-        self.page.add(KantslerApp(self.page))
-        self.page.update()
 
+class StudiWorkPage(_PlaceholderPage):
+    def __init__(self, app: "App"):
+        super().__init__(app, "Учебная работа")
+
+
+class VprWorkPage(_PlaceholderPage):
+    def __init__(self, app: "App"):
+        super().__init__(app, "Военно-политическая работа")
+
+
+# ---------------------------------------------------------------------------
+# Приложение
+# ---------------------------------------------------------------------------
+class App:
+    def __init__(self, page: ft.Page):
+        self.page = page
+        self.logged_in = False
+
+        page.title = "Канцлер"
+        page.padding = 24
+        page.horizontal_alignment = ft.CrossAxisAlignment.CENTER
+        page.vertical_alignment = ft.MainAxisAlignment.START
+        page.theme_mode = ft.ThemeMode.LIGHT
+
+    def show(self, view: BasePage):
+        self.page.clean()
+        self.page.add(view)
+
+    def main(self):
+        actions = db.init_db()
+        if actions:
+            print("Миграция БД:", "; ".join(actions))
+        self.show(LoginPage(self))
+
+
+def run():
+    app_holder: dict = {}
+
+    def main(page: ft.Page):
+        app_holder["app"] = App(page)
+        app_holder["app"].main()
+
+    ft.run(main)
